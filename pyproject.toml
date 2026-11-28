@@ -1,0 +1,23 @@
+[project]
+name = "trading-system"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "t-tech-investments==1.51.0",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "asyncpg>=0.30",
+    "pydantic-settings>=2.4",
+    "pyyaml>=6.0",
+    "apscheduler>=3.10",
+    "structlog>=24.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "ruff", "mypy", "alembic"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.setuptools.packages.find]
+where = ["src"]

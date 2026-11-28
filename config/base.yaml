@@ -1,0 +1,93 @@
+environment:
+  mode: "sandbox"
+  endpoints:
+    production:
+      rest: "https://invest-public-api.tbank.ru/rest"
+      grpc: "invest-public-api.tbank.ru:443"
+    sandbox:
+      rest: "https://sandbox-invest-public-api.tbank.ru/rest"
+      grpc: "sandbox-invest-public-api.tbank.ru:443"
+
+instruments:
+  - { symbol: "GAZP_TQBR", lot_size: 10 }
+  - { symbol: "SBER_TQBR", lot_size: 10 }
+  - { symbol: "LKOH_TQBR", lot_size: 1 }
+  - { symbol: "GMKN_TQBR", lot_size: 10 }
+  - { symbol: "ROSN_TQBR", lot_size: 10 }
+  - { symbol: "NVTK_TQBR", lot_size: 10 }
+  - { symbol: "PLZL_TQBR", lot_size: 1 }
+  - { symbol: "TATN_TQBR", lot_size: 10 }
+  - { symbol: "CHMF_TQBR", lot_size: 10 }
+  - { symbol: "NLMK_TQBR", lot_size: 10 }
+  - { symbol: "ALRS_TQBR", lot_size: 10 }
+  - { symbol: "MTSS_TQBR", lot_size: 10 }
+  - { symbol: "MGNT_TQBR", lot_size: 1 }
+  - { symbol: "MOEX_TQBR", lot_size: 10 }
+  - { symbol: "VTBR_TQBR", lot_size: 10000 }
+  - { symbol: "AFKS_TQBR", lot_size: 10 }
+  - { symbol: "IRAO_TQBR", lot_size: 100 }
+  - { symbol: "FEES_TQBR", lot_size: 1000 }
+  - { symbol: "HYDR_TQBR", lot_size: 1000 }
+  - { symbol: "RUAL_TQBR", lot_size: 10 }
+  - { symbol: "BR_SPBFUT", lot_size: 1 }
+  - { symbol: "GD_SPBFUT", lot_size: 1 }
+  - { symbol: "SV_SPBFUT", lot_size: 1 }
+  - { symbol: "NG_SPBFUT", lot_size: 1 }
+  - { symbol: "Si_SPBFUT", lot_size: 1 }
+  - { symbol: "CR_SPBFUT", lot_size: 1 }
+  - { symbol: "MX_SPBFUT", lot_size: 1 }
+  - { symbol: "SR_SPBFUT", lot_size: 1 }
+  - { symbol: "GZ_SPBFUT", lot_size: 1 }
+  - { symbol: "GK_SPBFUT", lot_size: 1 }
+
+schedule:
+  data_service: "*/15 * * * *"
+  trade_service: "* * * * *"
+  analysis_service: "1 * * * *"
+  trade_initiation: "5 * * * *"
+
+data_service:
+  candle_interval: "CANDLE_INTERVAL_HOUR"
+  candle_limit_per_request: 2400
+  max_period_days: 90
+  integrity_lookback_days: 7
+  retry: { max_attempts: 3, backoff_seconds: 2.0, backoff_multiplier: 2.0 }
+
+analysis:
+  bars_required: 100
+  bars_minimum: 28
+  indicators:
+    rsi: { period: 14, overbought: 70, oversold: 30, weight_overbought: -2, weight_oversold: 2 }
+    macd: { fast: 12, slow: 26, signal: 9, weight_bullish: 1, weight_bearish: -1 }
+    stochastic: { k_period: 14, d_period: 3, overbought: 80, oversold: 20, weight_overbought: -2, weight_oversold: 2 }
+    cci: { period: 20, overbought: 100, oversold: -100, weight_overbought: -1, weight_oversold: 1 }
+    williams_r: { period: 14, overbought: -20, oversold: -80, weight_overbought: -2, weight_oversold: 2 }
+    mfi: { period: 14, overbought: 80, oversold: 20, weight_overbought: -2, weight_oversold: 2 }
+    ultimate_oscillator: { periods: [7, 14, 28], overbought: 70, oversold: 30, weight_overbought: -2, weight_oversold: 2 }
+    bollinger_bands: { period: 20, std_multiplier: 2.0, weight_above_upper: -2, weight_below_lower: 2 }
+    atr: { period: 14 }
+  score_thresholds: { strong_buy: 6, buy: 3, sell: -3, strong_sell: -6 }
+
+risk:
+  risk_per_trade: 0.01
+  max_position_fraction: 0.10
+  min_position_fraction: 0.001
+  atr_multiplier_stop: 1.5
+  risk_reward_ratio: 2.0
+  max_open_positions: 5
+  max_positions_per_symbol: 1
+  max_daily_drawdown_pct: 0.05
+  max_equity_drawdown_pct: 0.20
+
+trading:
+  order_type: "ORDER_TYPE_MARKET"
+  time_in_force: "TIME_IN_FORCE_DAY"
+  confirm_margin_trade: false
+  slippage_threshold_pct: 0.005
+  order_state_poll_interval_sec: 2
+  order_state_timeout_sec: 30
+  idempotency_key_prefix: "tsys"
+
+trade_service: { reconciliation_tolerance_lots: 0 }
+logging: { level: "INFO", format: "json" }
+features: { enable_trading: true, dry_run: false }
