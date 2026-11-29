@@ -13,8 +13,7 @@ Type=simple
 User=@APP_USER@
 Group=@APP_USER@
 WorkingDirectory=@APP_DIR@
-# .env экспортируется в окружение процесса, в т.ч. GRPC_DEFAULT_SSL_ROOTS_FILE_PATH,
-# который gRPC читает напрямую.
+# Секреты и настройки БД; приложение также читает .env само (pydantic-settings).
 EnvironmentFile=@APP_DIR@/.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@APP_DIR@/.venv/bin/python -m trading_system.main

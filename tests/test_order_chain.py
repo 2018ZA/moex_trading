@@ -209,8 +209,16 @@ def test_average_price_is_per_unit_not_order_total():
     staged = NS(stages=[NS(price=money(300), quantity=1), NS(price=money(303), quantity=2)],
                 lots_executed=3, executed_order_price=money(9060))
     assert average_fill_price(staged, LOT) == Decimal(302)
-    total_only = NS(stages=[], lots_executed=3, executed_order_price=money(9060))
+    # без stages: средняя цена позиции важнее неоднозначной суммы ордера
+    avg_only = NS(stages=[], lots_executed=3, average_position_price=money(301),
+                  executed_order_price=money(9060))
+    assert average_fill_price(avg_only, LOT) == Decimal(301)
+    total_only = NS(stages=[], lots_executed=3, average_position_price=money(0),
+                    executed_order_price=money(9060))
     assert average_fill_price(total_only, LOT) == Decimal(302)
+    nothing = NS(stages=[], lots_executed=0, average_position_price=money(301),
+                 executed_order_price=money(0))
+    assert average_fill_price(nothing, LOT) is None
 
 
 def test_duplicate_is_not_a_refusal():

@@ -80,14 +80,22 @@ async def cancel_order(client, *, account_id: str, order_id: str) -> None:
 def average_fill_price(state, lot_size: int) -> Decimal | None:
     """Средняя цена за 1 инструмент.
 
-    OrderState.executed_order_price — сумма по ордеру, а не цена, поэтому основной источник —
-    stages. Деление суммы на (лоты × лотность) — запасной вариант.
+    Порядок источников (описания полей — из orders.proto SDK 1.51.0):
+    1. stages: quantity — «количество лотов», price — «цена за 1 инструмент»;
+       средняя = Σ(price × quantity) / Σ quantity.
+    2. average_position_price — «средняя цена позиции по сделке», за 1 инструмент.
+    3. executed_order_price / (лоты × лотность): в OrderState поле описано как
+       «произведение средней цены покупки на количество лотов», единицы неоднозначны,
+       поэтому это последний вариант.
     """
     stages = [s for s in (state.stages or []) if s.quantity > 0]
+    avg_position = money_value_to_decimal(getattr(state, "average_position_price", None))
     if stages:
         lots = sum(s.quantity for s in stages)
         value = sum((money_value_to_decimal(s.price) * s.quantity for s in stages), Decimal(0))
         price = value / lots
+    elif state.lots_executed > 0 and avg_position > 0:
+        price = avg_position
     elif state.lots_executed > 0:
         total = money_value_to_decimal(state.executed_order_price)
         price = total / (state.lots_executed * lot_size)

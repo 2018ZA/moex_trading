@@ -172,10 +172,6 @@ class Secrets(BaseSettings):
     tinkoff_sandbox_token: SecretStr | None = None
     tinkoff_prod_account_id: str = ""
     tinkoff_sandbox_account_id: str = ""
-    # gRPC не читает системное хранилище сертификатов, а API T-Bank подписан
-    # Russian Trusted Root CA (Минцифры). Путь к bundle с этим корнем, напр.
-    # /etc/ssl/certs/ca-certificates.crt после deploy/install.sh.
-    grpc_default_ssl_roots_file_path: str = ""
     db_host: str = "127.0.0.1"
     db_port: int = 5432
     db_name: str = "trading_system_moex"

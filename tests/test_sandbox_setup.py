@@ -93,6 +93,14 @@ async def test_status_flags_missing_configured_account(capsys):
     assert await ss.cmd_status(client, "sb-1") == 0
 
 
+async def test_client_refuses_disabled_tls_verification(monkeypatch):
+    from trading_system.infrastructure.tinkoff_client import tinkoff_client
+    monkeypatch.setenv("SSL_TBANK_VERIFY", "false")
+    with pytest.raises(RuntimeError, match="SSL_TBANK_VERIFY"):
+        async with tinkoff_client():
+            pass
+
+
 @pytest.mark.parametrize("argv", [["payin", "--amount", "0"], ["open", "--amount", "-1"],
                                   ["payin", "--amount", str(ss.MAX_PAYIN + 1)]])
 def test_amount_validation(argv):

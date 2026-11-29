@@ -32,22 +32,12 @@ def account_id() -> str:
     return value
 
 
-def _configure_grpc_roots() -> None:
-    """Передать gRPC bundle с корнем Минцифры, если он задан в .env.
-
-    gRPC читает GRPC_DEFAULT_SSL_ROOTS_FILE_PATH при создании первого канала, поэтому
-    переменная окружения процесса (systemd EnvironmentFile) имеет приоритет.
-    """
-    path = get_settings().secrets.grpc_default_ssl_roots_file_path
-    if path:
-        if not os.path.isfile(path):
-            raise RuntimeError(f"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: файл не найден: {path}")
-        os.environ.setdefault("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", path)
-
-
 @asynccontextmanager
 async def tinkoff_client() -> AsyncIterator[AsyncClient]:
-    _configure_grpc_roots()
+    # SDK 1.51.0 сам передаёт gRPC корень Минцифры (t_tech/invest/certs/RussianTrustedRootCA.pem),
+    # пока SSL_TBANK_VERIFY не равен "false". Отключённая проверка TLS недопустима.
+    if os.getenv("SSL_TBANK_VERIFY", "true").lower() != "true":
+        raise RuntimeError("SSL_TBANK_VERIFY отключает проверку TLS-сертификата брокера — уберите его")
     target, token = _target_and_token()
     async with AsyncClient(token, target=target) as client:
         yield client

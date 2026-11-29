@@ -194,12 +194,13 @@ for key in TINKOFF_SANDBOX_TOKEN TINKOFF_SANDBOX_ACCOUNT_ID TINKOFF_PROD_TOKEN \
            TINKOFF_PROD_ACCOUNT_ID; do
     grep -qE "^$key=" "$APP_DIR/.env" || printf '%s=\n' "$key" >> "$APP_DIR/.env"
 done
+# Убрать устаревшую настройку прошлых версий скрипта: SDK передаёт gRPC корень Минцифры сам.
+sed -i '/^GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/d' "$APP_DIR/.env"
 env_set DB_HOST 127.0.0.1
 env_set DB_PORT 5432
 env_set DB_NAME "$DB_NAME"
 env_set DB_USER "$DB_USER"
 env_set DB_PASSWORD "$DB_PASSWORD"
-env_set GRPC_DEFAULT_SSL_ROOTS_FILE_PATH "$CA_BUNDLE"
 if [[ -z "$(env_get TINKOFF_SANDBOX_TOKEN)" && -t 0 ]]; then
     read -r -s -p "Вставьте sandbox-токен T-Invest (ввод скрыт, Enter — пропустить): " TOKEN
     echo

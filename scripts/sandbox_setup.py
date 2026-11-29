@@ -15,7 +15,11 @@ import asyncio
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
+
+# SDK 1.51.0 помечает deprecated все методы сервисов (включая get_candles/post_order) — шум.
+warnings.filterwarnings("ignore", message=r".* is deprecated as of 1\.0\.0")
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)  # .env и config/base.yaml читаются относительно корня проекта
@@ -148,8 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(code, "name", "") == "UNAUTHENTICATED":
             print("Проверьте TINKOFF_SANDBOX_TOKEN: нужен токен именно для песочницы.")
         elif getattr(code, "name", "") == "UNAVAILABLE":
-            print("Нет соединения. Частая причина — gRPC не доверяет сертификату Минцифры: "
-                  "проверьте GRPC_DEFAULT_SSL_ROOTS_FILE_PATH в .env (deploy/README.md).")
+            print("Нет соединения с API песочницы: проверьте сеть, DNS и файрвол (deploy/README.md).")
         return 1
     except RuntimeError as e:  # не задан токен / нет bundle сертификатов
         print(f"Ошибка: {e}")

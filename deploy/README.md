@@ -12,7 +12,7 @@ Ubuntu 22.04 тоже подходит: Python 3.12 ставится из PPA de
 | Код | `/opt/moex_trading`, системный пользователь `moex` без shell |
 | Python | `.venv`, SDK `t-tech-investments==1.51.0` из реестра T-Bank, проект |
 | БД | роль `trading_app` со случайным паролем, база `trading_system_moex` в UTF8, `alembic upgrade head` |
-| `.env` | права `600`, пароль БД, путь к сертификатам для gRPC, sandbox-токен (спросит) |
+| `.env` | права `600`, пароль БД, sandbox-токен (спросит) |
 | systemd | сервис `moex-trading` включён в автозапуск, но **не запущен** |
 
 Повторный запуск безопасен: он обновляет код, зависимости и схему БД, а `.env`, пароль и данные не трогает.
@@ -21,8 +21,7 @@ Ubuntu 22.04 тоже подходит: Python 3.12 ставится из PPA de
 
 Серверы T-Bank (`invest-public-api.tbank.ru`, `sandbox-invest-public-api.tbank.ru`, реестр
 `opensource.tbank.ru`) используют сертификаты, выданные **Russian Trusted Root CA**. Стандартные
-хранилища Ubuntu/Debian и встроенный список gRPC этому центру не доверяют. Без него не работает ни
-`pip install` SDK, ни подключение к API.
+хранилища Ubuntu/Debian этому центру не доверяют, поэтому без него не работает `pip install` SDK.
 
 Как скрипт решает, каким сертификатам доверять:
 
@@ -37,9 +36,10 @@ Ubuntu 22.04 тоже подходит: Python 3.12 ставится из PPA de
 
 Проверку TLS скрипт не отключает.
 
-gRPC не читает системное хранилище. Поэтому в `.env` записывается
-`GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt`. Эту переменную берут и
-systemd-сервис, и `scripts/sandbox_setup.py`.
+Системное хранилище сертификатов нужно `pip` и `curl`. Для gRPC-подключения к API SDK 1.51.0 сам
+передаёт корень Минцифры из своего пакета (`t_tech/invest/certs/RussianTrustedRootCA.pem`).
+Переменную `SSL_TBANK_VERIFY=false`, которая эту проверку отключает, не задавайте: с ней система
+откажется запускаться.
 
 ## 1. Получить код на сервере
 
@@ -143,7 +143,8 @@ sudo bash ~/moex_trading/deploy/install.sh
 | Симптом | Причина и что делать |
 |---|---|
 | `pip`: `certificate verify failed` | Сертификаты Минцифры не установлены: перезапустите `install.sh`, проверьте `ls /usr/local/share/ca-certificates/` |
-| `sandbox_setup.py`: `UNAVAILABLE` | gRPC не видит сертификаты: в `.env` должен быть `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` |
+| `sandbox_setup.py`: `UNAVAILABLE` | Нет связи с API: `curl -sS -o /dev/null https://sandbox-invest-public-api.tbank.ru/`, проверьте файрвол и DNS |
+| `DeprecatedWarning: … is deprecated as of 1.0.0` | Шум SDK: в 1.51.0 так помечены все методы, включая `get_candles` и `post_order`. На работу не влияет |
 | `UNAUTHENTICATED` | Неверный токен или боевой токен вместо sandbox |
 | `TINKOFF_SANDBOX_ACCOUNT_ID не задан` | Выполните `sandbox_setup.py open` |
 | Сервис перезапускается в цикле | `journalctl -u moex-trading -n 100`; после 5 падений за 10 минут systemd прекращает попытки |

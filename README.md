@@ -362,7 +362,6 @@ cp .env.example .env
 |---|---|
 | `TINKOFF_PROD_TOKEN` / `TINKOFF_SANDBOX_TOKEN` | токены T-Invest; обязателен только токен режима `environment.mode` |
 | `TINKOFF_PROD_ACCOUNT_ID` / `TINKOFF_SANDBOX_ACCOUNT_ID` | счета; номер счёта песочницы записывает `scripts/sandbox_setup.py open` |
-| `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` | bundle корневых сертификатов с Russian Trusted Root CA для gRPC (см. «SDK брокера») |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | PostgreSQL |
 | `ALGOPACK_API_KEY`, `TELEGRAM_*` | зарезервированы, кодом не используются |
 
@@ -383,10 +382,11 @@ cp .env.example .env
 > pip install t-tech-investments==1.51.0 --index-url https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple
 > ```
 >
-> Реестр и API T-Bank подписаны сертификатом **Russian Trusted Root CA** (Минцифры). Без него в системе
-> `pip` и gRPC выдают ошибку проверки сертификата. Не отключайте проверку TLS: на сервере сертификат с
+> Реестр T-Bank подписан сертификатом **Russian Trusted Root CA** (Минцифры). Без него в системе
+> `pip` выдаёт ошибку проверки сертификата. Не отключайте проверку TLS: на сервере сертификат с
 > проверкой отпечатка ставит [`deploy/install.sh`](deploy/install.sh), подробности — в [`deploy/README.md`](deploy/README.md).
-> gRPC берёт корневые сертификаты из `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` в `.env`.
+> Для подключения к API SDK сам передаёт gRPC этот корень из своего пакета. `SSL_TBANK_VERIFY=false`
+> отключает проверку, поэтому система с ним не запускается.
 >
 > **Сервер (Ubuntu/Debian):** установка, PostgreSQL, systemd и счёт песочницы описаны в [`deploy/README.md`](deploy/README.md).
 
