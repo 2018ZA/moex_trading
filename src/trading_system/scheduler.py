@@ -3,7 +3,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from .config import get_settings
-from .services import analysis_service, data_service, trade_initiation, trade_service
+from .services import pipeline, trade_service
 
 
 def build_scheduler() -> AsyncIOScheduler:
@@ -17,11 +17,10 @@ def build_scheduler() -> AsyncIOScheduler:
             id=jid,
             max_instances=1,
             coalesce=True,
-            misfire_grace_time=30,
+            # Конвейер может опоздать на загрузке истории; лучше поздно, чем пропустить час.
+            misfire_grace_time=300,
         )
 
-    add(data_service.ensure_integrity, cfg.app.schedule["data_service"], "data_service")
+    add(pipeline.run_hourly, cfg.app.schedule["pipeline"], "pipeline")
     add(trade_service.run, cfg.app.schedule["trade_service"], "trade_service")
-    add(analysis_service.run_analysis, cfg.app.schedule["analysis_service"], "analysis_service")
-    add(trade_initiation.run, cfg.app.schedule["trade_initiation"], "trade_initiation")
     return sch

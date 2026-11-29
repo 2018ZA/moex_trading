@@ -1,0 +1,39 @@
+# Шаблон: @APP_DIR@ и @APP_USER@ подставляет deploy/install.sh.
+[Unit]
+Description=MOEX trading system (T-Invest API)
+Wants=network-online.target
+After=network-online.target postgresql.service
+Requires=postgresql.service
+# Не перезапускать бесконечно при ошибке конфигурации: 5 попыток за 10 минут.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@APP_USER@
+Group=@APP_USER@
+WorkingDirectory=@APP_DIR@
+# .env экспортируется в окружение процесса, в т.ч. GRPC_DEFAULT_SSL_ROOTS_FILE_PATH,
+# который gRPC читает напрямую.
+EnvironmentFile=@APP_DIR@/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@APP_DIR@/.venv/bin/python -m trading_system.main
+Restart=on-failure
+RestartSec=30
+# Планировщик живёт в одном процессе: один экземпляр — одна цепочка ордеров.
+KillSignal=SIGINT
+TimeoutStopSec=60
+
+# Ограничения процесса
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=@APP_DIR@
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

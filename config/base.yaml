@@ -29,44 +29,84 @@ instruments:
   - { symbol: "FEES_TQBR", lot_size: 1000 }
   - { symbol: "HYDR_TQBR", lot_size: 1000 }
   - { symbol: "RUAL_TQBR", lot_size: 10 }
-  - { symbol: "BR_SPBFUT", lot_size: 1 }
-  - { symbol: "GD_SPBFUT", lot_size: 1 }
-  - { symbol: "SV_SPBFUT", lot_size: 1 }
-  - { symbol: "NG_SPBFUT", lot_size: 1 }
-  - { symbol: "Si_SPBFUT", lot_size: 1 }
-  - { symbol: "CR_SPBFUT", lot_size: 1 }
-  - { symbol: "MX_SPBFUT", lot_size: 1 }
-  - { symbol: "SR_SPBFUT", lot_size: 1 }
-  - { symbol: "GZ_SPBFUT", lot_size: 1 }
-  - { symbol: "GK_SPBFUT", lot_size: 1 }
+# Фьючерсы (SPBFUT) исключены: нет пересчёта пунктов в рубли, учёта ГО и смены контракта.
+# Код откажется открывать по ним сделки, даже если добавить их обратно.
 
 schedule:
-  data_service: "*/15 * * * *"
+  # Конвейер: свечи -> анализ -> вход. Последовательно, поэтому анализ видит только что
+  # загруженный бар. Часовая свеча закрывается в HH:00, запуск в HH:01.
+  pipeline: "1 * * * *"
   trade_service: "* * * * *"
-  analysis_service: "1 * * * *"
-  trade_initiation: "5 * * * *"
 
 data_service:
-  candle_interval: "CANDLE_INTERVAL_HOUR"
-  candle_limit_per_request: 2400
-  max_period_days: 90
+  series:
+    "1h": { candle_interval: "CANDLE_INTERVAL_HOUR", history_days: 90, chunk_days: 30 }
+    # 5 лет для пивотов до 5y плюс запас на праздники.
+    "1d": { candle_interval: "CANDLE_INTERVAL_DAY", history_days: 1890, chunk_days: 365 }
+  # Каждый запуск перезапрашивает это окно: пропуски закрываются без календаря торгов.
   integrity_lookback_days: 7
   retry: { max_attempts: 3, backoff_seconds: 2.0, backoff_multiplier: 2.0 }
 
 analysis:
-  bars_required: 100
-  bars_minimum: 28
+  bars_required: 600       # часовых баров в расчёте
+  bars_minimum: 260        # меньше — анализ не выполняется (EMA200 и Ишимоку)
+  daily_bars_required: 400 # дневных баров для трендовых индикаторов *_1d
+  min_families: 4          # меньше доступных семейств — сигнал NEUTRAL
+  # Балл = взвешенное среднее баллов семейств, диапазон [-1; 1].
+  family_weights: { trend: 0.30, momentum: 0.15, oscillators: 0.20, volume: 0.15, pivots: 0.20 }
+  score_thresholds: { strong_buy: 0.50, buy: 0.25, sell: -0.25, strong_sell: -0.50 }
+  # Не покупать против тренда и не продавать против него.
+  trend_filter: { enabled: true, min_trend_score: 0.10 }
+  # Параметры и веса внутри семейства. Не указанное берётся из services/analysis/catalog.py.
   indicators:
-    rsi: { period: 14, overbought: 70, oversold: 30, weight_overbought: -2, weight_oversold: 2 }
-    macd: { fast: 12, slow: 26, signal: 9, weight_bullish: 1, weight_bearish: -1 }
-    stochastic: { k_period: 14, d_period: 3, overbought: 80, oversold: 20, weight_overbought: -2, weight_oversold: 2 }
-    cci: { period: 20, overbought: 100, oversold: -100, weight_overbought: -1, weight_oversold: 1 }
-    williams_r: { period: 14, overbought: -20, oversold: -80, weight_overbought: -2, weight_oversold: 2 }
-    mfi: { period: 14, overbought: 80, oversold: 20, weight_overbought: -2, weight_oversold: 2 }
-    ultimate_oscillator: { periods: [7, 14, 28], overbought: 70, oversold: 30, weight_overbought: -2, weight_oversold: 2 }
-    bollinger_bands: { period: 20, std_multiplier: 2.0, weight_above_upper: -2, weight_below_lower: 2 }
+    ema_alignment: { periods: [20, 50, 200] }
+    macd: { fast: 12, slow: 26, signal: 9 }
+    adx: { period: 14, weak: 20, strong: 30 }
+    aroon: { period: 25 }
+    ichimoku: { tenkan: 9, kijun: 26, senkou: 52 }
+    parabolic_sar: { step: 0.02, max_step: 0.2 }
+    supertrend: { period: 10, multiplier: 3.0 }
+    ema_alignment_1d: { periods: [50, 200] }
+    macd_1d: { fast: 12, slow: 26, signal: 9 }
+    roc: { period: 12 }
+    trix: { period: 15, signal: 9 }
+    tsi: { long: 25, short: 13, signal: 7 }
+    awesome_oscillator: { fast: 5, slow: 34 }
+    rsi: { period: 14, oversold: 30, overbought: 70 }
+    stochastic: { k_period: 14, k_smooth: 3, d_period: 3, oversold: 20, overbought: 80 }
+    stoch_rsi: { rsi_period: 14, stoch_period: 14, k_smooth: 3, d_period: 3, oversold: 20, overbought: 80 }
+    # Williams %R = быстрый %K − 100: дубль стохастика, поэтому вес 0 (считается и сохраняется).
+    williams_r: { period: 14, oversold: -80, overbought: -20, weight: 0 }
+    cci: { period: 20, oversold: -100, overbought: 100 }
+    cmo: { period: 14, oversold: -50, overbought: 50 }
+    ultimate_oscillator: { periods: [7, 14, 28], oversold: 30, overbought: 70 }
+    mfi: { period: 14, oversold: 20, overbought: 80 }
+    bollinger: { period: 20, std_multiplier: 2.0 }
+    keltner: { ema_period: 20, atr_period: 10, multiplier: 2.0 }
+    cmf: { period: 20, scale: 0.25 }
+    chaikin_oscillator: { fast: 3, slow: 10 }
+    obv: { ema_period: 20 }
+    force_index: { period: 13 }
+    vwap: { period: 20 }
     atr: { period: 14 }
-  score_thresholds: { strong_buy: 6, buy: 3, sell: -3, strong_sell: -6 }
+  pivots:
+    vote_method: "classic"   # голосует один метод: все методы строятся по одним High/Low/Close
+    daily_max_staleness_days: 5
+    horizons:
+      - { name: "1h", bars: 1 }
+      - { name: "4h", bars: 4 }
+      - { name: "12h", bars: 12 }
+      - { name: "1d", days: 1 }
+      - { name: "2d", days: 2 }
+      - { name: "7d", days: 7 }
+      - { name: "14d", days: 14 }
+      - { name: "1m", days: 30 }
+      - { name: "3m", days: 91 }
+      - { name: "6m", days: 182 }
+      - { name: "12m", days: 365 }
+      - { name: "2y", days: 730 }
+      - { name: "3y", days: 1095 }
+      - { name: "5y", days: 1826 }
 
 risk:
   risk_per_trade: 0.01
@@ -78,6 +118,7 @@ risk:
   max_positions_per_symbol: 1
   max_daily_drawdown_pct: 0.05
   max_equity_drawdown_pct: 0.20
+  cash_buffer_pct: 0.005     # запас на комиссию и проскальзывание
 
 trading:
   order_type: "ORDER_TYPE_MARKET"
@@ -87,7 +128,9 @@ trading:
   order_state_poll_interval_sec: 2
   order_state_timeout_sec: 30
   idempotency_key_prefix: "tsys"
+  max_signal_age_minutes: 90  # сигнал старше — вход не открывается
 
 trade_service: { reconciliation_tolerance_lots: 0 }
 logging: { level: "INFO", format: "json" }
-features: { enable_trading: true, dry_run: false }
+# dry_run включён, пока цепочка ордеров не проверена в песочнице (см. README).
+features: { enable_trading: true, dry_run: true }
