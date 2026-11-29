@@ -12,6 +12,9 @@ dependencies = [
     "structlog>=24.1",
 ]
 
+[project.scripts]
+moexctl = "trading_system.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "ruff", "mypy", "alembic"]
 

@@ -220,6 +220,8 @@ sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@APP_USER@|$APP_USER|g" \
     "$APP_DIR/deploy/$SERVICE.service" > "/etc/systemd/system/$SERVICE.service"
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
+chmod 0755 "$APP_DIR/moexctl"
+ln -sfn "$APP_DIR/moexctl" /usr/local/bin/moexctl  # статистика и логи: moexctl --help
 if systemctl is-active --quiet "$SERVICE"; then
     systemctl restart "$SERVICE"
     echo "  сервис перезапущен с новым кодом"
@@ -237,5 +239,6 @@ cat <<EOF
 Дальше:
   sudo -u $APP_USER $APP_DIR/.venv/bin/python $APP_DIR/scripts/sandbox_setup.py status
   sudo -u $APP_USER $APP_DIR/.venv/bin/python $APP_DIR/scripts/sandbox_setup.py open --amount 1000000
-  sudo systemctl start $SERVICE && sudo journalctl -u $SERVICE -f
+  sudo systemctl start $SERVICE
+  moexctl            # сводка; moexctl check — проверки; moexctl logs -f — логи; moexctl --help
 EOF

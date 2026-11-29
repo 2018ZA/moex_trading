@@ -22,6 +22,7 @@ from trading_system.services import trade_initiation, trade_service
 UID = "e6123145-9665-43e0-8413-cd61b8aa9b13"
 SYMBOL = "SBER_TQBR"
 LOT = 10
+COMMISSION = Decimal("0.0005")  # как в песочнице: 0,05 % от суммы
 
 
 class Code(enum.Enum):
@@ -115,7 +116,8 @@ class Broker:
         stages = [NS(price=money(order.price), quantity=order.lots)] if order.lots else []
         return NS(order_id="exchange-1", execution_report_status=order.status,
                   lots_executed=order.lots, stages=stages,
-                  executed_order_price=money(order.price * order.lots * LOT))
+                  executed_order_price=money(order.price * order.lots * LOT),
+                  executed_commission=money(order.price * order.lots * LOT * COMMISSION))
 
     async def cancel_order(self, *, account_id, order_id, order_id_type):
         self.cancelled.append(order_id)
@@ -364,6 +366,12 @@ async def test_stop_loss_and_take_profit_close_position(db, broker, price):
     trade = await the_trade()
     assert (trade.status, trade.closed_lots) == ("CLOSED", 33)
     assert broker.units == 0 and len(sells(broker)) == 1
+    # итог сделки для статистики
+    assert trade.exit_reason == ("SL" if Decimal(price) <= trade.stop_loss else "TP")
+    assert trade.exit_price == Decimal(price)
+    assert trade.opened_at is not None and trade.closed_at >= trade.opened_at
+    entry_fee = Decimal(300) * 33 * LOT * COMMISSION
+    assert trade.commission == entry_fee + Decimal(price) * 33 * LOT * COMMISSION
 
 
 async def test_price_inside_bounds_keeps_position(db, broker):
@@ -391,10 +399,16 @@ async def test_partial_close_sells_only_remainder_next_time(db, broker):
     await trade_service.run()
     trade = await the_trade()
     assert (trade.status, trade.closed_lots) == ("OPEN", 13)
+    assert trade.exit_price == Decimal(250)
+    broker.price = Decimal(240)
     broker.fill, broker.fill_lots = Report.EXECUTION_REPORT_STATUS_FILL, None
     await trade_service.run()
     assert [o[2] for o in sells(broker)] == [33, 20]
-    assert (await the_trade()).status == "CLOSED" and broker.units == 0
+    trade = await the_trade()
+    assert trade.status == "CLOSED" and broker.units == 0
+    # средняя цена выхода взвешена по лотам обоих закрывающих ордеров
+    assert trade.exit_price == ((Decimal(250) * 13 + Decimal(240) * 20) / 33).quantize(Decimal("1e-9"))
+    assert trade.exit_reason == "SL"
 
 
 async def test_working_close_is_not_duplicated_and_settles_once(db, broker):

@@ -1,5 +1,6 @@
 """Точка входа: инициализация конфига, логирования, планировщика."""
 import asyncio
+import logging
 
 import structlog
 
@@ -9,7 +10,19 @@ from .scheduler import build_scheduler
 
 async def main() -> None:
     settings = get_settings()
-    structlog.configure(processors=[structlog.processors.JSONRenderer()])
+    level = logging.getLevelName(str(settings.app.logging.get("level", "INFO")).upper())
+    structlog.configure(
+        # JSON-строка на событие: {"event", "level", "timestamp" (UTC ISO), ...}.
+        # moexctl logs разбирает именно этот формат.
+        processors=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(ensure_ascii=False),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(
+            level if isinstance(level, int) else logging.INFO),
+    )
     log = structlog.get_logger()
 
     log.info(

@@ -296,7 +296,7 @@ UPDATE risk_halts SET cleared_at = now() WHERE kind = 'TOTAL' AND cleared_at IS 
 |---|---|---|
 | `kline_data` | свечи | `symbol`, `interval` (`1h`/`1d`), `open_time`, OHLC (`Numeric(20,9)`), `volume`; уникальность `(symbol, interval, open_time)` |
 | `oscillator_data` | анализ бара | FK → `kline_data`, совместимые колонки индикаторов, `composite_score`, `trend_score`, `atr`, `details`, `pivots`; уникальность `(symbol, timestamp)` |
-| `open_trades` | сделки | `instrument_uid`, `lot_size`, `quantity_lots`, `closed_lots`, цены и SL/TP, `status`, ключи ордеров; на символ не более одной незавершённой сделки |
+| `open_trades` | сделки | `instrument_uid`, `lot_size`, `quantity_lots`, `closed_lots`, цены и SL/TP, `status`, ключи ордеров; итог: `opened_at`, `exit_price` (средняя по закрывающим ордерам), `exit_reason` (SL/TP), `closed_at`, `commission` (вход + выход); на символ не более одной незавершённой сделки |
 | `account_equity_history` | капитал | `equity`, `peak_equity`; пишется каждый час |
 | `risk_halts` | запреты входов | `kind` (`DAILY`/`TOTAL`), `reason`, `expires_at`, `cleared_at` |
 
@@ -430,8 +430,23 @@ python -m trading_system.main
 5. `stages` заполнены и дают цену за одну бумагу; `cancel_order` работает с клиентским ключом.
 6. `get_candles(instrument_id="SBER_TQBR", from_, to, interval)` отдаёт часовые и дневные свечи нужной глубины.
    Время дневной свечи соответствует ожиданиям: окна пивотов считаются от её `open_time`.
-7. Имена и сигнатуры методов совпадают с установленным SDK.
-8. Полный цикл: сигнал → вход → позиция → срабатывание SL → закрытие.
+7. ~~Имена и сигнатуры методов совпадают с установленным SDK.~~ Проверено на SDK 1.51.0: все вызовы
+   `client.<сервис>.<метод>(…)` и читаемые поля ответов совпадают, тесты проходят на настоящем SDK.
+8. Полный цикл: сигнал → вход → позиция → срабатывание SL → закрытие (`moexctl trades` покажет цену и
+   причину выхода, P&L и R).
+
+## Мониторинг и статистика
+
+`moexctl` (файл в корне проекта, на сервере — `/usr/local/bin/moexctl`) показывает статистику по свечам,
+скору и индикаторам, сделкам и капиталу, запускает проверки и читает журнал сервиса. Команды и примеры —
+в [`deploy/README.md`](deploy/README.md#мониторинг-moexctl).
+
+```bash
+moexctl --help
+```
+
+Логи сервиса — JSON-строка на событие с полями `event`, `level`, `timestamp` (UTC); уровень задаёт
+`logging.level` в `config/base.yaml` (`DEBUG` показывает, например, `trade.in_bounds` каждую минуту).
 
 ## Тесты
 
@@ -449,7 +464,9 @@ TEST_DATABASE_URL=postgresql+asyncpg://USER:PASSWORD@127.0.0.1:5432/trading_test
 |---|---|
 | `test_indicators.py` | формулы против эталонов и ручного расчёта, тождества (%R = %K − 100, CMO = 2·RSI Катлера − 100), плоский рынок, окна пивотов |
 | `test_analysis_pipeline.py` | модель балла, фильтр тренда, вес дубля, валидация конфига, загрузка свечей кусками, upsert анализа, лимиты просадки |
-| `test_order_chain.py` | цепочка ордеров на имитации брокера, проверки риска при входе, сквозной конвейер «свечи → анализ → вход» |
+| `test_order_chain.py` | цепочка ордеров на имитации брокера, проверки риска при входе, сквозной конвейер «свечи → анализ → вход», цена/причина выхода и комиссия |
+| `test_cli.py` | `moexctl`: проверки PASS/WARN/FAIL, отчёты на настоящем анализе, математика статистики сделок, разбор журнала |
+| `test_sandbox_setup.py` | скрипт счёта песочницы, запрет отключения проверки TLS |
 
 Без `TEST_DATABASE_URL` выполняются только тесты чистых функций. Если SDK не установлен, используется заглушка из
 `tests/stubs/`: такой прогон не подтверждает совместимость с настоящим SDK.

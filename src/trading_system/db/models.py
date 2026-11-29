@@ -118,6 +118,14 @@ class OpenTrade(Base):
     close_attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     closed_lots: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     position_fraction_used: Mapped[Decimal] = mapped_column(Numeric(10, 6), nullable=False)
+    # Итог сделки для статистики. exit_price — средняя цена за 1 бумагу по всем закрывающим
+    # ордерам (взвешенная по лотам); commission — сумма executed_commission входа и выхода, RUB.
+    opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    exit_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(20, 9), nullable=True)
+    exit_reason: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)  # SL / TP
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    commission: Mapped[Decimal] = mapped_column(Numeric(20, 9), nullable=False, default=0,
+                                                server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

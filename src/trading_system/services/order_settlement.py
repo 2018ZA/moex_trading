@@ -4,6 +4,7 @@
 обрабатывать одну сделку одновременно, поэтому строка блокируется и статус перепроверяется:
 повторный расчёт того же ордера ничего не меняет.
 """
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import structlog
@@ -14,8 +15,22 @@ from ..config import get_settings
 from ..db.models import OpenTrade, TradeStatus
 from ..db.session import session_scope
 from ..infrastructure.orders import FINAL_ORDER_STATUSES, average_fill_price
+from ..infrastructure.quotation import money_value_to_decimal
 
 log = structlog.get_logger(__name__)
+
+
+def _commission(state) -> Decimal:
+    """Фактическая комиссия ордера (executed_commission), RUB; нет данных — 0."""
+    return money_value_to_decimal(getattr(state, "executed_commission", None))
+
+
+def _execution_time(state) -> datetime:
+    """Время последней сделки ордера (stages[].execution_time), иначе — текущее."""
+    # пустой protobuf Timestamp SDK отдаёт как 1970-01-01 — такие значения пропускаются
+    times = [s.execution_time for s in (getattr(state, "stages", None) or [])
+             if getattr(s, "execution_time", None) and s.execution_time.year > 2000]
+    return max(times) if times else datetime.now(timezone.utc)
 
 
 async def _locked(session, trade_id: int) -> OpenTrade | None:
@@ -59,6 +74,8 @@ async def settle_entry(trade_id: int, state) -> None:
             trade.stop_loss = trade.stop_loss + shift
             trade.take_profit = trade.take_profit + shift
         trade.quantity_lots = filled
+        trade.commission = (trade.commission or Decimal(0)) + _commission(state)
+        trade.opened_at = _execution_time(state)
         trade.status = TradeStatus.OPEN
         log.info("trade.entry.filled", trade_id=trade.id, lots=filled, price=str(trade.entry_price))
 
@@ -85,10 +102,24 @@ async def settle_close(trade_id: int, close_order_id: str, state) -> None:
             trade.status = TradeStatus.RECONCILIATION_NEEDED
             return
 
+        if executed > 0:
+            price = average_fill_price(state, trade.lot_size)
+            if price is None:
+                log.warning("trade.close.no_fill_price", trade_id=trade.id)
+            else:
+                # средняя цена выхода по всем закрывающим ордерам, взвешенная по лотам
+                done = trade.closed_lots
+                previous = trade.exit_price if trade.exit_price is not None else price
+                trade.exit_price = ((previous * done + price * executed) / (done + executed)
+                                    ).quantize(Decimal("0.000000001"))
+            trade.commission = (trade.commission or Decimal(0)) + _commission(state)
         trade.closed_lots += executed
         if executed == remaining:
             trade.status = TradeStatus.CLOSED
-            log.info("trade.close.filled", trade_id=trade.id, lots=executed)
+            trade.closed_at = _execution_time(state)
+            log.info("trade.close.filled", trade_id=trade.id, lots=executed,
+                     price=None if trade.exit_price is None else str(trade.exit_price),
+                     reason=trade.exit_reason)
         else:
             # Остаток снова под контролем SL/TP; следующая попытка получит новый order_id.
             trade.status = TradeStatus.OPEN

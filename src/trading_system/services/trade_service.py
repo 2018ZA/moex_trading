@@ -160,28 +160,31 @@ async def _check_exit(client, trade: OpenTrade, prices: dict[str, Decimal], acco
         log.warning("trade.no_price", trade_id=trade.id, symbol=trade.symbol)
         return
 
-    triggered = ((trade.stop_loss is not None and price <= trade.stop_loss)
-                 or (trade.take_profit is not None and price >= trade.take_profit))
-    if not triggered:
+    if trade.stop_loss is not None and price <= trade.stop_loss:
+        reason = "SL"
+    elif trade.take_profit is not None and price >= trade.take_profit:
+        reason = "TP"
+    else:
         log.debug("trade.in_bounds", trade_id=trade.id, price=str(price))
         return
 
-    log.info("trade.close.triggered", trade_id=trade.id, price=str(price))
+    log.info("trade.close.triggered", trade_id=trade.id, price=str(price), reason=reason)
     if get_settings().app.features.get("dry_run", False):
-        log.info("trade.close.dry_run", trade_id=trade.id)
+        log.info("trade.close.dry_run", trade_id=trade.id, reason=reason)
         return
 
-    order_id = await _mark_pending_close(trade.id)
+    order_id = await _mark_pending_close(trade.id, reason)
     if order_id is not None:
         await _submit_close(client, trade, order_id, account)
 
 
-async def _mark_pending_close(trade_id: int) -> str | None:
+async def _mark_pending_close(trade_id: int, reason: str) -> str | None:
     """Намерение закрыть фиксируется ДО отправки ордера. Возвращает новый ключ ордера."""
     async with session_scope() as s:
         trade = await s.get(OpenTrade, trade_id, with_for_update=True)
         if trade is None or trade.status != TradeStatus.OPEN:
             return None
+        trade.exit_reason = reason
         trade.close_attempt += 1
         order_id = make_order_id(trade.client_order_id, "close", trade.close_attempt)
         trade.status = TradeStatus.PENDING_CLOSE
