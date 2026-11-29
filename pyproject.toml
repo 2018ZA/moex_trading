@@ -12,8 +12,17 @@ dependencies = [
     "structlog>=24.1",
 ]
 
+[project.scripts]
+moexctl = "trading_system.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "ruff", "mypy", "alembic"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100

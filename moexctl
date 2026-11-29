@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Статистика по БД, проверки и логи торговой системы.
+#   ./moexctl            сводка
+#   ./moexctl --help     все команды
+# deploy/install.sh ставит ссылку /usr/local/bin/moexctl, поэтому на сервере достаточно `moexctl`.
+set -euo pipefail
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PY="$DIR/.venv/bin/python"
+[[ -x "$PY" ]] || { echo "нет $PY: сначала запустите deploy/install.sh" >&2; exit 1; }
+# .env с паролем БД доступен только владельцу (права 600) и root; journalctl тоже требует прав.
+if [[ $EUID -ne 0 && ! -r "$DIR/.env" ]]; then
+    exec sudo "$0" "$@"
+fi
+export PYTHONDONTWRITEBYTECODE=1  # не оставлять root-файлы __pycache__ в каталоге сервиса
+exec "$PY" -m trading_system.cli "$@"

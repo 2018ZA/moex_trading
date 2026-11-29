@@ -1,7 +1,7 @@
 """Риск-ориентированный размер позиции с компаундингом от текущего баланса."""
 from dataclasses import dataclass
 from decimal import Decimal
-from ..config import RiskConfig
+from ..strategy import RiskParams
 
 
 @dataclass(frozen=True)
@@ -12,7 +12,7 @@ class PositionSize:
 
 
 def calculate_position_size(*, equity: Decimal, entry_price: Decimal, stop_price: Decimal,
-                            lot_size: int, risk: RiskConfig) -> PositionSize | None:
+                            lot_size: int, risk: RiskParams) -> PositionSize | None:
     if equity <= 0 or entry_price <= 0 or lot_size <= 0:
         return None
     dist = abs(entry_price - stop_price) / entry_price
