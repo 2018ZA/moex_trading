@@ -8,8 +8,13 @@
     moexctl trades [--days N]    активные сделки и статистика закрытых
     moexctl risk [--days N]      капитал, просадка по дням, блокировки
     moexctl logs [...]           логи сервиса (journalctl) в читаемом виде
+    moexctl profile [...]        профили стратегии: стоп/тейк, пороги сигналов, риск
+    moexctl history load|signals загрузка свечей и расчёт сигналов по прошлым барам
+    moexctl backtest [...]       прогон профилей по истории (без реальных сделок)
 
-Время выводится по Москве (МСК). Только чтение: команда ничего не меняет в БД.
+Время выводится по Москве (МСК). Отчёты только читают БД. Пишут в БД: profile (изменение
+профилей), history (свечи и сигналы), backtest (результаты). Ни одна команда не отправляет
+ордера.
 """
 from __future__ import annotations
 
@@ -120,6 +125,14 @@ def num(x: Any, digits: int = 2) -> str:
     return f"{float(x):,.{digits}f}".replace(",", " ")
 
 
+def price(x: Any) -> str:
+    """Цена: дешёвые бумаги (ГидроРоссети, ФСК) — с большим числом знаков."""
+    if x is None:
+        return "—"
+    v = abs(float(x))
+    return num(x, 6 if v < 1 else 4 if v < 10 else 2)
+
+
 def signed(x: Any, digits: int = 2, colored: bool = True) -> str:
     if x is None:
         return "—"
@@ -165,6 +178,26 @@ async def fetch(sql: str, **params) -> list[dict]:
 def settings():
     from .config import get_settings
     return get_settings()
+
+
+async def active_strategy() -> tuple[Optional[Any], Optional[str]]:
+    """(стратегия, None) или (None, причина, почему активный профиль не читается)."""
+    from .strategy import load_strategy
+    try:
+        return await load_strategy(), None
+    except Exception as e:  # noqa: BLE001 — показываем причину в отчёте
+        return None, str(e).splitlines()[0]
+
+
+def profile_line(p) -> str:
+    stop = (f"стоп {p.stop_loss_pct:g}% / тейк {p.take_profit_pct:g}%" if p.stop_mode == "percent"
+            else f"стоп {p.atr_multiplier:g}×ATR / тейк {p.risk_reward_ratio:g}×стоп")
+    return (f"{bold(p.name)}: покупка при скоре ≥ +{p.buy_min_score}, выход при ≤ {p.sell_max_score}"
+            f"{'' if p.exit_on_sell_signal else ' (выход по сигналу выкл)'}; {stop}; "
+            f"риск {p.risk_per_trade_pct:g}%, позиция ≤ {p.max_position_pct:g}%, "
+            f"позиций ≤ {p.max_open_positions}, входов в день на тикер ≤ "
+            f"{p.max_entries_per_symbol_per_day}; просадка день {p.max_daily_drawdown_pct:g}% / "
+            f"всего {p.max_total_drawdown_pct:g}%")
 
 
 def configured_symbols() -> list[str]:
@@ -303,10 +336,11 @@ async def cmd_status(args) -> int:
     print(f"  режим: {bold(cfg.environment.mode)}, торговля: "
           f"{'вкл' if cfg.features.get('enable_trading') else 'выкл'}, dry_run: "
           f"{yellow('да — ордера не отправляются') if dry else red('нет — ордера отправляются')}")
-    r = cfg.risk
-    print(f"  риск: {pct(r.risk_per_trade)} на сделку, позиция ≤ {pct(r.max_position_fraction, 0)}, "
-          f"стоп {r.atr_multiplier_stop}×ATR, R:R {r.risk_reward_ratio}, позиций ≤ {r.max_open_positions}, "
-          f"просадка: день {pct(r.max_daily_drawdown_pct, 0)} / всего {pct(r.max_equity_drawdown_pct, 0)}")
+    strategy, problem = await active_strategy()
+    print(f"  профиль {profile_line(strategy.base)}" if strategy else red(f"  профиль: {problem}"))
+    from .market import in_session
+    print(f"  основная сессия сейчас: {green('идёт') if in_session(now) else dim('закрыта')}"
+          + dim(" (по расписанию будней, без учёта праздников)"))
 
     section("Счёт")
     eq = await fetch("SELECT recorded_at, equity, peak_equity FROM account_equity_history "
@@ -417,6 +451,16 @@ async def run_checks(broker: bool = False, now: Optional[datetime] = None) -> li
     else:
         add("FAIL", "миграции", f"ревизия {current}, нужна {head}: alembic upgrade head")
 
+    # --- профиль стратегии
+    strategy, problem = await active_strategy()
+    if strategy:
+        add("PASS", "профиль", f"активен {strategy.base.name}"
+            + (f", переопределения: {', '.join(sorted(strategy.overrides))}" if strategy.overrides else "")
+            + (f", покупки отключены: {', '.join(sorted(strategy.disabled))}" if strategy.disabled else ""))
+    else:
+        add("FAIL", "профиль", f"{problem} — входы не открываются")
+    base = strategy.base if strategy else None
+
     # --- конфигурация
     secrets = settings().secrets
     account = (secrets.tinkoff_sandbox_account_id if cfg.environment.mode == "sandbox"
@@ -449,6 +493,35 @@ async def run_checks(broker: bool = False, now: Optional[datetime] = None) -> li
         short = [f"{s} ({r['n']})" for s, r in last.items() if r["n"] < cfg.analysis.bars_minimum]
         if short:
             add("WARN", "свечи 1h", f"меньше {cfg.analysis.bars_minimum} баров для анализа: {', '.join(short)}")
+
+    # --- только основная сессия будней
+    foreign = await fetch("""
+        SELECT count(*) AS n FROM (
+            SELECT open_time AT TIME ZONE 'Europe/Moscow' AS t FROM kline_data WHERE interval = '1h') x
+        WHERE extract(isodow FROM t) > 5
+           OR extract(hour FROM t) NOT BETWEEN
+              CASE WHEN t::date >= CAST(:new_from AS date) THEN CAST(:new_first AS int)
+                   ELSE CAST(:old_first AS int) END AND CAST(:last AS int)""",
+        new_from=cfg.market.sessions[-1].valid_from,
+        new_first=cfg.market.sessions[-1].first_bar_hour,
+        old_first=cfg.market.sessions[0].first_bar_hour,
+        last=cfg.market.sessions[-1].last_bar_hour)
+    if foreign[0]["n"]:
+        add("FAIL", "сессия", f"{foreign[0]['n']} часовых баров вне основной сессии будней "
+                              "(выходные, утро, вечер)")
+    elif last:
+        add("PASS", "сессия", "все свечи — основная сессия будних дней")
+
+    # --- скачки цены, похожие на неучтённый сплит
+    jumps = await fetch("""
+        SELECT symbol, open_time, open_price / prev - 1 AS gap FROM (
+            SELECT symbol, open_time, open_price,
+                   lag(close_price) OVER (PARTITION BY symbol ORDER BY open_time) AS prev
+            FROM kline_data WHERE interval = '1d') d
+        WHERE prev > 0 AND abs(open_price / prev - 1) > 0.35 ORDER BY open_time DESC LIMIT 10""")
+    if jumps:
+        add("WARN", "сплиты", "гэп > 35% между днями (проверьте корректировку свечей): " + ", ".join(
+            f"{j['symbol']} {ts(j['open_time'])[:8]} {float(j['gap']):+.0%}" for j in jumps))
 
     # --- свечи 1d: глубина для самого длинного горизонта пивотов
     longest = max((h.days or 0) for h in cfg.analysis.pivots.horizons)
@@ -484,9 +557,10 @@ async def run_checks(broker: bool = False, now: Optional[datetime] = None) -> li
             add("WARN", "анализ", f"последний закрытый бар не проанализирован: {', '.join(behind)}")
         else:
             add("PASS", "анализ", f"последний бар проанализирован у {len(analysis)} инструментов")
-        thin = [s for s, r in analysis.items() if (r["families"] or 0) < cfg.analysis.min_families]
+        min_families = base.min_families if base else 4
+        thin = [s for s, r in analysis.items() if (r["families"] or 0) < min_families]
         if thin:
-            add("WARN", "анализ", f"семейств меньше {cfg.analysis.min_families} (сигнал NEUTRAL): "
+            add("WARN", "анализ", f"семейств меньше {min_families} (сигнал NEUTRAL): "
                                   f"{', '.join(thin)}")
         errors = await fetch("""
             WITH last AS (SELECT DISTINCT ON (symbol) symbol, details FROM oscillator_data
@@ -510,7 +584,7 @@ async def run_checks(broker: bool = False, now: Optional[datetime] = None) -> li
         add("WARN", "сделки", f"ордер без финального статуса > 10 мин: {', '.join(stuck)}")
     opened = sum(1 for t in trades if t["status"] != "RECONCILIATION_NEEDED")
     if not recon and not stuck:
-        add("PASS", "сделки", f"активных {opened} из {cfg.risk.max_open_positions}")
+        add("PASS", "сделки", f"активных {opened} из {base.max_open_positions if base else '?'}")
 
     # --- риск
     halts = await active_halts()
@@ -563,12 +637,22 @@ async def broker_checks(account: str) -> list[Check]:
     from .infrastructure.quotation import money_value_to_decimal
     from .infrastructure.tinkoff_client import tinkoff_client
 
+    from .infrastructure.instruments import resolve_instrument
+
+    checks_lots: list[Check] = []
     try:
         async with tinkoff_client() as client:
+            # лотность не зависит от счёта и проверяется первой
+            lots = {i.symbol: (i.lot_size, (await resolve_instrument(client, i.symbol)).lot)
+                    for i in settings().app.instruments}
+            wrong = [f"{s} конфиг {c} → {a}" for s, (c, a) in lots.items() if c != a]
+            checks_lots.append(
+                Check("WARN", "лотность", "расходится с API (config/base.yaml): " + ", ".join(wrong))
+                if wrong else Check("PASS", "лотность", f"совпадает у всех {len(lots)} инструментов"))
             p = await client.operations.get_portfolio(account_id=account)
             positions = await client.operations.get_positions(account_id=account)
     except Exception as e:  # noqa: BLE001
-        return [Check("FAIL", "брокер", f"API недоступен: {e.__class__.__name__}: {e}")]
+        return [*checks_lots, Check("FAIL", "брокер", f"API недоступен: {e.__class__.__name__}: {e}")]
     result = [Check("PASS", "брокер", f"портфель {num(money_value_to_decimal(p.total_amount_portfolio))} ₽, "
                                       f"позиций {len(p.positions)}")]
     held = {s.instrument_uid: s.balance for s in positions.securities}
@@ -582,7 +666,7 @@ async def broker_checks(account: str) -> list[Check]:
                                                   f"по сделке {expected}"))
     if trades and len(result) == 1:
         result.append(Check("PASS", "брокер", f"позиции совпадают со сделками ({len(trades)})"))
-    return result
+    return [*checks_lots, *result]
 
 
 async def cmd_check(args) -> int:
@@ -627,13 +711,13 @@ async def cmd_candles(args) -> int:
             h["incomplete"] if h else "—",
             num(d["n"], 0) if d else red("0"), ts(d["first"])[:8] if d else "—",
             ts(d["last"])[:8] if d else "—", _gap(d, 86400) if d else "—",
-            num(last_close[s]["close_price"], 2) if s in last_close else "—",
+            price(last_close[s]["close_price"]) if s in last_close else "—",
         ])
     print(table(["инструмент", "1h баров", "с", "последний", "макс. разрыв", "незакр.",
                  "1d баров", "с", "последний", "макс. разрыв", "цена"],
                 out, right=[1, 4, 5, 6, 9, 10]))
-    print(dim("\nРазрыв 1h больше ~65ч — выходные/праздники; 1d больше 4д — праздники или пропуск."
-              " Незакр. — текущий бар, ещё не закрытый."))
+    print(dim("\nТолько основная сессия будних дней. Разрыв 1h ~14ч — ночь, ~63ч — выходные,"
+              " больше — праздники или пропуск; 1d больше 4д — праздники или пропуск."))
     return 0
 
 
@@ -657,8 +741,8 @@ async def candles_of(symbol: str, interval: str, limit: int) -> int:
     prev = None
     for r in rows:
         change = None if prev is None else (r["close_price"] - prev) / prev * 100
-        out.append([ts(r["open_time"]), num(r["open_price"]), num(r["high_price"]),
-                    num(r["low_price"]), num(r["close_price"]), signed(change),
+        out.append([ts(r["open_time"]), price(r["open_price"]), price(r["high_price"]),
+                    price(r["low_price"]), price(r["close_price"]), signed(change),
                     num(r["volume"], 0), "" if r["is_complete"] else yellow("идёт")])
         prev = r["close_price"]
     print(bold(f"{symbol} {interval}, последние {len(rows)} баров (МСК)"))
@@ -685,26 +769,34 @@ async def cmd_signals(args) -> int:
     if not latest:
         print("Анализа ещё нет: конвейер запускается каждый час в ЧЧ:01")
         return 1
-    latest.sort(key=lambda r: r["overall_score"], reverse=True)
+    from .strategy import StrategyProfile, classify
+    strategy, problem = await active_strategy()
+    latest.sort(key=lambda r: r["composite_score"] or 0, reverse=True)
     out = []
     for r in latest:
+        profile = strategy.for_symbol(r["symbol"]) if strategy else StrategyProfile()
+        # сигнал по порогам действующего профиля, а не на момент расчёта
+        r["overall_signal"], r["suppressed"] = classify(
+            _f(r["composite_score"]), _f(r["trend_score"]), r["family_count"] or 0, profile)
         fam = r["families"] or {}
-        out.append([r["symbol"], ts(r["timestamp"]), num(r["close_price"]),
+        out.append([r["symbol"], ts(r["timestamp"]), price(r["close_price"]),
                     f"{r['overall_score']:+d}", score_bar(_f(r["composite_score"]), 6),
                     *[_fam(fam.get(k)) for k, _ in FAMILY_SHORT],
                     color_signal(r["overall_signal"]),
                     dim(r["suppressed"] or ""),
                     _level(r["support"]), _level(r["resistance"])])
-    print(bold("Последний анализ по инструментам") + dim("  (скор = итог × 100, диапазон −100…+100)"))
+    print(bold("Последний анализ по инструментам") + dim("  (скор −10…+10 = итог × 10)"))
     print(table(["инструмент", "бар", "цена", "скор", "−1 … +1",
                  *[n for _, n in FAMILY_SHORT], "сигнал", "подавлен", "поддержка", "сопротивл."],
                 out, right=[2, 3, 5, 6, 7, 8, 9]))
-    a = settings().app.analysis
-    th = a.score_thresholds
-    print(dim(f"Пороги скора: STRONG BUY ≥ {th.strong_buy * 100:+.0f}, BUY ≥ {th.buy * 100:+.0f}, "
-              f"SELL ≤ {th.sell * 100:+.0f}, STRONG SELL ≤ {th.strong_sell * 100:+.0f}; "
-              f"BUY требует тренд ≥ {a.trend_filter.min_trend_score:+.2f}, "
-              f"семейств ≥ {a.min_families}."))
+    if strategy:
+        b = strategy.base
+        print(dim(f"Профиль {b.name}: STRONG BUY ≥ +{b.strong_buy_score}, BUY ≥ +{b.buy_min_score}, "
+                  f"SELL ≤ {b.sell_max_score}, STRONG SELL ≤ {b.strong_sell_score}; "
+                  + (f"тренд ≥ {b.min_trend_score:+.2f} для покупки, " if b.require_trend else "без фильтра тренда, ")
+                  + f"семейств ≥ {b.min_families}."))
+    else:
+        print(red(f"Профиль: {problem}"))
 
     hours = args.hours
     stats = (await fetch(f"""
@@ -722,6 +814,14 @@ async def cmd_signals(args) -> int:
     print(f"  строк {stats['n']}, инструментов {stats['symbols']}, баров {stats['bars']}; "
           f"скор min {stats['min']}, среднее {stats['avg']}, max {stats['max']}, σ {stats['std']}, "
           f"средний |скор| {stats['avg_abs']}")
+    levels = await fetch(f"""
+        SELECT overall_score AS score, count(*) AS n FROM oscillator_data
+        WHERE timestamp >= now() - make_interval(hours => :h) {'AND symbol = :s' if args.symbol else ''}
+        GROUP BY 1 ORDER BY 1""", h=hours, **({"s": args.symbol.upper()} if args.symbol else {}))
+    top = max(x["n"] for x in levels)
+    for x in levels:
+        print(f"  {x['score']:+3d} {'█' * max(1, round(30 * x['n'] / top)):30} {x['n']}")
+    print(dim("  сигналы ниже — по профилю, действовавшему при расчёте"))
     dist = await fetch(f"""
         SELECT overall_signal AS signal, count(*) AS n FROM oscillator_data
         WHERE timestamp >= now() - make_interval(hours => :h) {'AND symbol = :s' if args.symbol else ''}
@@ -762,7 +862,7 @@ def _fam(v) -> str:
 def _level(x) -> str:
     if not x:
         return "—"
-    return f"{num(x.get('value'))} {dim(x.get('level', ''))}"
+    return f"{price(x.get('value'))} {dim(x.get('level', ''))}"
 
 
 # ============================================================== indicators
@@ -821,8 +921,8 @@ async def cmd_indicators(args) -> int:
             out.append([name, hz.get("source", ""), "", "", "", "", "", dim(hz["error"])])
             continue
         lv = hz.get("levels", {}).get(method, {})
-        out.append([name, hz.get("source", ""), hz.get("bars", ""), num(lv.get("s1")), num(lv.get("pp")),
-                    num(lv.get("r1")), _fam(hz.get("vote")), hz.get("weight", "")])
+        out.append([name, hz.get("source", ""), hz.get("bars", ""), price(lv.get("s1")), price(lv.get("pp")),
+                    price(lv.get("r1")), _fam(hz.get("vote")), hz.get("weight", "")])
     print(table(["горизонт", "серия", "баров", "S1", "PP", "R1", "голос", "вес"], out,
                 right=[2, 3, 4, 5, 6, 7]))
     print(f"ближайшая поддержка {_level(pivots.get('nearest_support'))}, "
@@ -911,15 +1011,15 @@ async def cmd_trades(args) -> int:
         out = []
         for t in active:
             p = prices.get(t["symbol"])
-            price = p["close_price"] if p else None
+            last_price = p["close_price"] if p else None
             shares = (t["quantity_lots"] - t["closed_lots"]) * (t["lot_size"] or 1)
-            pnl = None if price is None else (price - t["entry_price"]) * shares
+            pnl = None if last_price is None else (last_price - t["entry_price"]) * shares
             risk = (t["entry_price"] - t["stop_loss"]) if t["stop_loss"] else None
-            r_now = None if pnl is None or not risk else float((price - t["entry_price"]) / risk)
+            r_now = None if pnl is None or not risk else float((last_price - t["entry_price"]) / risk)
             status = red(t["status"]) if t["status"] == "RECONCILIATION_NEEDED" else t["status"]
             out.append([f"#{t['id']}", t["symbol"], status, ts(t["opened_at"] or t["created_at"]),
-                        t["quantity_lots"] - t["closed_lots"], num(t["entry_price"]), num(t["stop_loss"]),
-                        num(t["take_profit"]), num(price), signed(pnl), signed(r_now, 2),
+                        t["quantity_lots"] - t["closed_lots"], price(t["entry_price"]), price(t["stop_loss"]),
+                        price(t["take_profit"]), price(last_price), signed(pnl), signed(r_now, 2),
                         pct(t["position_fraction_used"], 1)])
         print(table(["id", "инструмент", "статус", "вход", "лотов", "цена входа", "SL", "TP",
                      "цена*", "P&L ₽", "R", "доля"], out, right=[4, 5, 6, 7, 8, 9, 10, 11]))
@@ -943,7 +1043,7 @@ async def cmd_trades(args) -> int:
         net = None if pnl is None else pnl - Decimal(t["commission"] or 0)
         start, end = t["opened_at"] or t["created_at"], t["closed_at"]
         out.append([f"#{t['id']}", t["symbol"], ts(start), ts(end), t["closed_lots"],
-                    num(t["entry_price"]), num(t["exit_price"]), t["exit_reason"] or "—",
+                    price(t["entry_price"]), price(t["exit_price"]), t["exit_reason"] or "—",
                     signed(net), signed(trade_r(t), 2), ago(start, end) if start and end else "—"])
     print(table(["id", "инструмент", "вход", "выход", "лотов", "цена входа", "цена выхода",
                  "причина", "P&L нетто ₽", "R", "удержание"], out, right=[4, 5, 6, 8, 9, 10]))
@@ -983,7 +1083,11 @@ async def cmd_trades(args) -> int:
 # ============================================================== risk
 
 async def cmd_risk(args) -> int:
-    cfg = settings().app.risk
+    from .strategy import StrategyProfile
+    strategy, _ = await active_strategy()
+    profile = strategy.base if strategy else StrategyProfile()
+    daily_limit = profile.max_daily_drawdown_pct / 100
+    total_limit = profile.max_total_drawdown_pct / 100
     rows = await fetch("""
         SELECT (recorded_at AT TIME ZONE 'Europe/Moscow')::date AS day,
                (array_agg(equity ORDER BY recorded_at))[1] AS open,
@@ -1002,12 +1106,12 @@ async def cmd_risk(args) -> int:
             from_peak = (r["peak"] - r["close"]) / r["peak"] if r["peak"] else None
             out.append([r["day"].strftime("%d.%m.%y"), num(r["open"]), num(r["close"]), num(r["low"]),
                         signed(float(change) * 100 if change is not None else None),
-                        _limit(day_dd, cfg.max_daily_drawdown_pct), _limit(from_peak, cfg.max_equity_drawdown_pct),
+                        _limit(day_dd, daily_limit), _limit(from_peak, total_limit),
                         r["n"]])
         print(table(["день", "начало", "конец", "минимум", "изм.%", "просадка дня", "от пика", "записей"],
                     out, right=[1, 2, 3, 4, 5, 6, 7]))
-        print(dim(f"Лимиты: день {pct(cfg.max_daily_drawdown_pct, 0)} (до полуночи МСК), "
-                  f"всего {pct(cfg.max_equity_drawdown_pct, 0)} от пика (снимается вручную)."))
+        print(dim(f"Лимиты профиля {profile.name}: день {pct(daily_limit, 0)} (до полуночи МСК), "
+                  f"всего {pct(total_limit, 0)} от пика (снимается вручную)."))
     halts = await fetch("SELECT id, kind, reason, created_at, expires_at, cleared_at FROM risk_halts "
                         "ORDER BY created_at DESC LIMIT 20")
     section("Блокировки входа")
@@ -1033,6 +1137,308 @@ def _limit(x, limit: float) -> str:
     s = pct(x)
     v = float(x)
     return red(s) if v >= limit else yellow(s) if v >= limit * 0.6 else s
+
+
+# ============================================================== profile
+
+INT_FIELDS = ("buy_min_score", "strong_buy_score", "sell_max_score", "strong_sell_score",
+              "min_families", "max_signal_age_minutes", "max_open_positions",
+              "max_entries_per_symbol_per_day")
+
+
+def parse_assignments(pairs: list[str], allowed: Iterable[str]) -> dict:
+    """["stop_loss_pct=1.5", "buy_enabled=false"] → значения с проверкой имён."""
+    from .strategy import StrategyProfile
+    allowed = tuple(allowed)
+    out: dict = {}
+    for pair in pairs:
+        key, sep, raw = pair.partition("=")
+        if not sep or key not in allowed:
+            raise ValueError(f"неизвестный параметр «{pair}». Доступно: {', '.join(allowed)}")
+        if raw.lower() in ("null", "none", ""):
+            out[key] = None
+        elif key == "enabled" or StrategyProfile.model_fields.get(key) is not None \
+                and StrategyProfile.model_fields[key].annotation is bool:
+            if raw.lower() not in ("true", "false", "1", "0", "да", "нет"):
+                raise ValueError(f"{key}: true или false")
+            out[key] = raw.lower() in ("true", "1", "да")
+        elif key in ("name", "description", "stop_mode"):
+            out[key] = raw
+        else:
+            out[key] = int(raw) if key in INT_FIELDS else float(raw.replace(",", "."))
+    return out
+
+
+async def cmd_profile(args) -> int:
+    from sqlalchemy import select, update
+
+    from .db.models import ProfileSymbolSetting, StrategyProfileRow
+    from .db.session import session_scope
+    from .strategy import OVERRIDE_FIELDS, PROFILE_FIELDS, StrategyProfile
+
+    action = args.action or "list"
+    async with session_scope() as s:
+        rows = (await s.execute(select(StrategyProfileRow).order_by(StrategyProfileRow.id))).scalars().all()
+        by_name = {r.name: r for r in rows}
+        if action == "list":
+            for r in rows:
+                mark = green("● активен") if r.is_active else dim("○")
+                print(f"{mark}  {profile_line(StrategyProfile.model_validate(r))}")
+                if r.description:
+                    print(dim(f"     {r.description}"))
+            print(dim("\nmoexctl profile show NAME | use NAME | clone SRC NEW | set NAME key=value … "
+                      "| symbol NAME SYMBOL key=value …"))
+            return 0
+
+        row = by_name.get(args.name)
+        if row is None:
+            print(red(f"Профиль «{args.name}» не найден. Есть: {', '.join(by_name)}"))
+            return 1
+
+        if action == "show":
+            settings_rows = (await s.execute(select(ProfileSymbolSetting)
+                             .where(ProfileSymbolSetting.profile_id == row.id)
+                             .order_by(ProfileSymbolSetting.symbol))).scalars().all()
+            print(bold(f"{row.name}") + (green("  ● активен") if row.is_active else ""))
+            print(table(["параметр", "значение"],
+                        [[f, getattr(row, f)] for f in PROFILE_FIELDS if f != "name"]))
+            if settings_rows:
+                section("Переопределения по инструментам (пусто = как в профиле)")
+                print(table(["инструмент", "покупки", *OVERRIDE_FIELDS],
+                            [[x.symbol, "вкл" if x.enabled else red("выкл"),
+                              *[getattr(x, f) for f in OVERRIDE_FIELDS]] for x in settings_rows]))
+            return 0
+
+        if action == "use":
+            StrategyProfile.model_validate(row)
+            await s.execute(update(StrategyProfileRow).values(is_active=False)
+                            .where(StrategyProfileRow.is_active.is_(True)))
+            await s.flush()
+            row.is_active = True
+            print(green(f"Активен профиль {row.name}. Действует со следующего запуска задач."))
+            return 0
+
+        if action == "clone":
+            if args.new_name in by_name:
+                print(red(f"Профиль «{args.new_name}» уже есть"))
+                return 1
+            values = {f: getattr(row, f) for f in PROFILE_FIELDS}
+            values.update(name=args.new_name, is_active=False,
+                          description=f"копия {row.name}")
+            s.add(StrategyProfileRow(**values))
+            print(green(f"Создан профиль {args.new_name} (не активен)."))
+            return 0
+
+        if action == "set":
+            changes = parse_assignments(args.values, [f for f in PROFILE_FIELDS if f != "name"])
+            merged = {**StrategyProfile.model_validate(row).model_dump(), **changes}
+            StrategyProfile(**merged)  # проверка диапазонов до записи
+            before = {k: getattr(row, k) for k in changes}
+            for key, value in changes.items():
+                setattr(row, key, value)
+            print(table(["параметр", "было", "стало"], [[k, before[k], v] for k, v in changes.items()]))
+            if row.is_active:
+                print(yellow("Профиль активен: изменения действуют со следующего запуска. Стоп и тейк "
+                             "уже открытых сделок не меняются."))
+            return 0
+
+        # symbol: переопределения для инструмента
+        symbol = args.symbol_name.upper()
+        if symbol not in configured_symbols():
+            print(red(f"{symbol} нет в config/base.yaml"))
+            return 1
+        item = (await s.execute(select(ProfileSymbolSetting).where(
+            ProfileSymbolSetting.profile_id == row.id,
+            ProfileSymbolSetting.symbol == symbol))).scalar_one_or_none()
+        if args.delete:
+            if item:
+                await s.delete(item)
+            print(f"Переопределения {symbol} в {row.name} удалены")
+            return 0
+        changes = parse_assignments(args.values, ["enabled", *OVERRIDE_FIELDS])
+        if not changes:
+            print(red("Укажите параметры: enabled=false, stop_loss_pct=3, … или --delete"))
+            return 1
+        base = StrategyProfile.model_validate(row)
+        merged = {f: getattr(item, f) for f in OVERRIDE_FIELDS} if item else {}
+        merged.update({k: v for k, v in changes.items() if k in OVERRIDE_FIELDS})
+        check = {k: v for k, v in merged.items() if v is not None}
+        if "buy_min_score" in check:
+            check["strong_buy_score"] = max(base.strong_buy_score, check["buy_min_score"])
+        if "sell_max_score" in check:
+            check["strong_sell_score"] = min(base.strong_sell_score, check["sell_max_score"])
+        StrategyProfile(**{**base.model_dump(), **check})
+        if item is None:
+            item = ProfileSymbolSetting(profile_id=row.id, symbol=symbol, enabled=True)
+            s.add(item)
+        for key, value in changes.items():
+            setattr(item, key, True if key == "enabled" and value is None else value)
+        print(green(f"{symbol} в профиле {row.name}: " + ", ".join(f"{k}={v}" for k, v in changes.items())))
+        return 0
+
+
+# ============================================================== history
+
+def quiet_logs() -> None:
+    import logging
+
+    import structlog
+    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING))
+
+
+def selected(symbols: Optional[list[str]]) -> list[str]:
+    if not symbols:
+        return configured_symbols()
+    wanted = [x.upper() for x in symbols]
+    unknown = [x for x in wanted if x not in configured_symbols()]
+    if unknown:
+        raise ValueError(f"нет в config/base.yaml: {', '.join(unknown)}")
+    return wanted
+
+
+async def cmd_history_load(args) -> int:
+    from .infrastructure.tinkoff_client import tinkoff_client
+    from .services import data_service
+
+    quiet_logs()
+    symbols, failed = selected(args.symbols), 0
+    async with tinkoff_client() as client:
+        for n, symbol in enumerate(symbols, 1):
+            try:
+                saved = await data_service.sync_symbol(client, symbol, history_days=args.days)
+                print(f"[{n}/{len(symbols)}] {symbol}: получено баров {saved}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                print(red(f"[{n}/{len(symbols)}] {symbol}: {e!r}"), flush=True)
+    return 1 if failed else 0
+
+
+def compute_history(symbols: list[str], days: int, force: bool, jobs: Optional[int]) -> int:
+    """Досчитывает сигналы за period; запускается вне цикла asyncio (процессы)."""
+    from .services import history
+
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    jobs = jobs or history.default_jobs()
+    print(f"Сигналы за {days} дн.: инструментов {len(symbols)}, процессов {jobs}. "
+          "Год по 20 бумагам — порядка 10 минут на 8 ядрах, дольше на меньшем числе.", flush=True)
+    done = history.compute_many(
+        symbols, since, force=force, jobs=jobs,
+        progress=lambda s, n, k: print(f"  [{k}/{len(symbols)}] {s}: новых сигналов {n}", flush=True))
+    return sum(done.values())
+
+
+# ============================================================== backtest
+
+METRIC_ROWS = [("return_pct", "доходность, %"), ("buy_and_hold_pct", "купить и держать, %"),
+               ("max_drawdown_pct", "макс. просадка, %"), ("trades", "сделок"),
+               ("win_rate_pct", "прибыльных, %"), ("profit_factor", "profit factor"),
+               ("expectancy_rub", "матожидание, ₽"), ("avg_r", "средний R"),
+               ("avg_win_rub", "ср. прибыль, ₽"), ("avg_loss_rub", "ср. убыток, ₽"),
+               ("avg_hold_hours", "удержание, ч"), ("commission_rub", "комиссия, ₽"),
+               ("final_capital", "капитал в конце, ₽"), ("by_reason", "выходы"),
+               ("halts", "блокировки")]
+
+
+def _metric(v) -> str:
+    if v is None:
+        return "—"
+    if isinstance(v, dict):
+        return " ".join(f"{k}×{n}" for k, n in v.items()) or "—"
+    return f"{v:,}".replace(",", " ")
+
+
+def print_metrics(results: list[tuple[str, dict]]) -> None:
+    print(table(["показатель", *[name for name, _ in results]],
+                [[label, *[_metric(m.get(key)) for _, m in results]] for key, label in METRIC_ROWS],
+                right=range(1, len(results) + 1)))
+
+
+def print_score_table(rows: list[dict]) -> None:
+    section("Что было с ценой после каждого значения скора (через 9 баров ≈ 1 торговый день)")
+    print(table(["скор", "баров", "ср. доходность %", "доля роста %"],
+                [[f"{r['score']:+d}", r["bars"], signed(r["avg_return_pct"], 3), r["up_share_pct"]]
+                 for r in rows], right=[0, 1, 2, 3]))
+    print(dim("Соседние бары пересекаются по времени, поэтому наблюдения не независимы."))
+
+
+async def cmd_backtest_run(args) -> int:
+    from .services import backtest
+    from .strategy import load_strategy
+
+    until = datetime.now(timezone.utc)
+    since = until - timedelta(days=args.days)
+    symbols = selected(args.symbols)
+    data = await backtest.load_data(symbols, since, until)
+    if not any(data[0].values()):
+        print(red("Нет свечей: moexctl history load"))
+        return 1
+    covered = sum(len(v) for v in data[1].values())
+    if not covered:
+        print(red("Нет сигналов за период: moexctl history signals"))
+        return 1
+    names = args.profile or [(await load_strategy()).base.name]
+    scores = backtest.score_table(*data)
+    results, runs = [], []
+    for name in names:
+        strategy = await load_strategy(name)
+        result = await backtest.run_backtest(strategy, since, until, symbols, data=data)
+        results.append((name, result))
+        if not args.no_save:
+            runs.append(await backtest.save_run(result, strategy, since, until, scores))
+    bars = sum(len(v) for v in data[0].values())
+    print(bold(f"Бэктест {ts(since)[:8]} – {ts(until)[:8]}") + dim(
+        f"  инструментов {len(symbols)}, баров {bars:,}, сигналов {covered:,}".replace(",", " ")))
+    c = settings().app.backtest
+    print(dim(f"Капитал {num(c.initial_capital, 0)} ₽, комиссия {c.commission_pct}% и проскальзывание "
+              f"{c.slippage_pct}% на сторону. Реальные сделки не создаются."))
+    print_metrics([(n, r.metrics) for n, r in results])
+    if len(results) == 1:
+        by_symbol = results[0][1].metrics["by_symbol"]
+        if by_symbol:
+            section("По инструментам")
+            print(table(["инструмент", "сделок", "прибыльных", "нетто ₽"],
+                        [[s, v["trades"], v["wins"], signed(v["pnl"])] for s, v in
+                         sorted(by_symbol.items(), key=lambda kv: -kv[1]["pnl"])], right=[1, 2, 3]))
+    print_score_table(scores)
+    if runs:
+        print(dim(f"\nСохранено: прогоны {', '.join('#' + str(r) for r in runs)} "
+                  "(таблицы backtest_runs, backtest_trades; moexctl backtest show ID)"))
+    print(yellow("Прошлый результат не гарантирует будущий. Не подбирайте параметры под один "
+                 "период: проверяйте на другом отрезке истории."))
+    return 0
+
+
+async def cmd_backtest_list(args) -> int:
+    rows = await fetch("SELECT id, created_at, profile_name, date_from, date_to, metrics "
+                       "FROM backtest_runs ORDER BY id DESC LIMIT :n", n=args.limit)
+    if not rows:
+        print("Прогонов нет: moexctl backtest")
+        return 0
+    print(table(["id", "запуск", "профиль", "период", "доходн. %", "просадка %", "сделок", "PF"],
+                [[r["id"], ts(r["created_at"]), r["profile_name"],
+                  f"{ts(r['date_from'])[:8]}–{ts(r['date_to'])[:8]}", r["metrics"].get("return_pct"),
+                  r["metrics"].get("max_drawdown_pct"), r["metrics"].get("trades"),
+                  _metric(r["metrics"].get("profit_factor"))] for r in rows], right=[0, 4, 5, 6, 7]))
+    return 0
+
+
+async def cmd_backtest_show(args) -> int:
+    run = await fetch("SELECT * FROM backtest_runs WHERE id = :i", i=args.run_id)
+    if not run:
+        print(f"Прогон #{args.run_id} не найден")
+        return 1
+    r = run[0]
+    print(bold(f"Прогон #{r['id']}: {r['profile_name']}, {ts(r['date_from'])[:8]} – {ts(r['date_to'])[:8]}"))
+    print_metrics([(r["profile_name"], r["metrics"])])
+    trades = await fetch("SELECT * FROM backtest_trades WHERE run_id = :i ORDER BY entry_time DESC "
+                         "LIMIT :n", i=args.run_id, n=args.limit)
+    section(f"Последние сделки прогона ({len(trades)})")
+    print(table(["инструмент", "скор", "вход", "цена", "SL", "TP", "выход", "цена", "причина", "нетто ₽", "R"],
+                [[t["symbol"], f"{t['score']:+d}", ts(t["entry_time"]), price(t["entry_price"]),
+                  price(t["stop_loss"]), price(t["take_profit"]), ts(t["exit_time"]), price(t["exit_price"]),
+                  t["exit_reason"], signed(t["pnl"]), signed(t["r_multiple"])] for t in reversed(trades)],
+                right=[1, 3, 4, 5, 7, 9, 10]))
+    return 0
 
 
 # ============================================================== logs
@@ -1124,6 +1530,50 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("-n", "--limit", type=int, default=20, help="сколько закрытых сделок показать")
     c = sub.add_parser("risk", help="капитал, просадки, блокировки")
     c.add_argument("--days", type=int, default=14)
+    c = sub.add_parser("profile", help="профили стратегии (стоп/тейк, пороги, риск)")
+    a = c.add_subparsers(dest="action")
+    a.add_parser("list", help="все профили")
+    x = a.add_parser("show", help="все параметры профиля")
+    x.add_argument("name")
+    x = a.add_parser("use", help="сделать профиль активным")
+    x.add_argument("name")
+    x = a.add_parser("clone", help="копия профиля")
+    x.add_argument("name")
+    x.add_argument("new_name")
+    x = a.add_parser("set", help="изменить параметры: set NAME stop_loss_pct=1.5 take_profit_pct=3")
+    x.add_argument("name")
+    x.add_argument("values", nargs="+", metavar="key=value")
+    x = a.add_parser("symbol", help="переопределения тикера: symbol NAME SBER_TQBR enabled=false")
+    x.add_argument("name")
+    x.add_argument("symbol_name")
+    x.add_argument("values", nargs="*", metavar="key=value")
+    x.add_argument("--delete", action="store_true")
+
+    c = sub.add_parser("history", help="свечи и сигналы за прошлые периоды")
+    a = c.add_subparsers(dest="action", required=True)
+    x = a.add_parser("load", help="загрузить или догрузить часовые свечи основной сессии")
+    x.add_argument("symbols", nargs="*")
+    x.add_argument("--days", type=int, help="глубина, дней (по умолчанию из конфига)")
+    x = a.add_parser("signals", help="посчитать сигналы по прошлым барам (без сделок)")
+    x.add_argument("symbols", nargs="*")
+    x.add_argument("--days", type=int, default=365)
+    x.add_argument("--force", action="store_true", help="пересчитать и уже посчитанные")
+    x.add_argument("--jobs", type=int, help="число процессов")
+
+    c = sub.add_parser("backtest", help="прогон профилей по истории")
+    c.add_argument("--days", type=int, default=365)
+    c.add_argument("--profile", action="append", help="профиль (можно несколько раз для сравнения)")
+    c.add_argument("--symbols", nargs="+")
+    c.add_argument("--no-signals", action="store_true", help="не досчитывать недостающие сигналы")
+    c.add_argument("--no-save", action="store_true")
+    c.add_argument("--jobs", type=int)
+    a = c.add_subparsers(dest="action")
+    x = a.add_parser("list", help="сохранённые прогоны")
+    x.add_argument("-n", "--limit", type=int, default=20)
+    x = a.add_parser("show", help="прогон и его сделки")
+    x.add_argument("run_id", type=int)
+    x.add_argument("-n", "--limit", type=int, default=40)
+
     c = sub.add_parser("logs", help="логи сервиса")
     c.add_argument("--since", help='период journalctl, напр. "2 hours ago", "today", "08:00"')
     c.add_argument("-n", "--lines", type=int, help="последние N записей")
@@ -1137,7 +1587,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 ASYNC = {"status": cmd_status, "check": cmd_check, "candles": cmd_candles, "signals": cmd_signals,
-         "indicators": cmd_indicators, "trades": cmd_trades, "risk": cmd_risk}
+         "indicators": cmd_indicators, "trades": cmd_trades, "risk": cmd_risk, "profile": cmd_profile}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1149,11 +1599,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if cmd == "logs":
             return cmd_logs(args)
+        if cmd == "history":
+            if args.action == "load":
+                return asyncio.run(_run(cmd_history_load, args))
+            total = compute_history(selected(args.symbols), args.days, args.force, args.jobs)
+            print(green(f"Посчитано сигналов: {total}"))
+            return 0
+        if cmd == "backtest":
+            if args.action == "list":
+                return asyncio.run(_run(cmd_backtest_list, args))
+            if args.action == "show":
+                return asyncio.run(_run(cmd_backtest_show, args))
+            if not args.no_signals:  # досчитываются только отсутствующие
+                compute_history(selected(args.symbols), args.days, False, args.jobs)
+            return asyncio.run(_run(cmd_backtest_run, args))
         return asyncio.run(_run(ASYNC[cmd], args))
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:  # moexctl ... | head
         return 0
+    except ValueError as e:  # неверный параметр профиля или тикер (включая ValidationError)
+        print(red(f"Ошибка: {e}"))
+        return 1
 
 
 async def _run(fn, args) -> int:

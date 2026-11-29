@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 import structlog
 from sqlalchemy import func, select
 
-from ..config import RiskConfig
+from ..strategy import RiskParams
 from ..db.models import AccountEquityHistory, RiskHalt
 from ..db.session import session_scope
 
@@ -48,7 +48,7 @@ async def active_halt(account: str, now: datetime) -> Optional[RiskHalt]:
         return res.scalar_one_or_none()
 
 
-async def update_and_check(account: str, equity: Decimal, risk: RiskConfig,
+async def update_and_check(account: str, equity: Decimal, risk: RiskParams,
                            now: Optional[datetime] = None) -> Optional[str]:
     """Записывает капитал и возвращает причину запрета новых входов или None."""
     now = now or datetime.now(timezone.utc)

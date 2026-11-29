@@ -11,7 +11,9 @@ from trading_system import cli
 from trading_system.config import InstrumentConfig, get_settings
 from trading_system.db.models import AccountEquityHistory, KlineData, OpenTrade, RiskHalt
 from trading_system.db.session import session_scope
-from trading_system.services import analysis_service
+from trading_system.market import is_session_bar
+from trading_system.services import analysis_service, history
+from trading_system.strategy import load_strategy
 
 from .test_analysis_pipeline import insert_bars, synthetic
 
@@ -35,9 +37,15 @@ async def env(db, monkeypatch):
         await s.execute(text("DROP TABLE alembic_version"))
 
 
+def session_bars(n, drift, end=NOW):
+    """Последние n часовых баров основной сессии будних дней."""
+    series = synthetic(n * 5, timedelta(hours=1), drift / 3, 3, end=end)
+    return [b for b in series if is_session_bar(b.open_time)][-n:]
+
+
 async def seed(drifts=(0.002, -0.002)):
     for symbol, drift in zip(SYMBOLS, drifts):
-        await insert_bars(synthetic(600, timedelta(hours=1), drift, 3, end=NOW), "1h", symbol)
+        await insert_bars(session_bars(600, drift), "1h", symbol)
         await insert_bars(synthetic(1900, timedelta(days=1), drift / 4, 4,
                                     end=NOW.replace(hour=0)), "1d", symbol)
         await analysis_service.analyze_symbol(symbol)
@@ -63,7 +71,7 @@ async def add(*rows):
 
 
 def args(**kw) -> Namespace:
-    defaults = dict(symbol=None, hours=24, days=30, limit=20, interval="1h", broker=False)
+    defaults = dict(symbol=None, hours=200, days=30, limit=20, interval="1h", broker=False)
     defaults.update(kw)
     return Namespace(**defaults)
 
@@ -77,11 +85,12 @@ async def test_check_passes_on_fresh_complete_data(env):
     assert not [c for c in checks if c.level == "FAIL"], checks
     assert ("анализ", "PASS") in by and ("свечи 1d", "PASS") in by and ("сделки", "PASS") in by
     assert ("миграции", "PASS") in by and ("капитал", "PASS") in by
+    assert ("профиль", "PASS") in by and ("сессия", "PASS") in by
 
 
 async def test_check_flags_outdated_schema(env):
     async with session_scope() as s:
-        await s.execute(text("UPDATE alembic_version SET version_num = '9d41b7e2c5a8'"))
+        await s.execute(text("UPDATE alembic_version SET version_num = 'b3f6a1d9e2c4'"))
     checks = await cli.run_checks()
     assert any(c.level == "FAIL" and c.name == "миграции" and "upgrade head" in c.message
                for c in checks)
@@ -89,11 +98,19 @@ async def test_check_flags_outdated_schema(env):
 
 async def test_check_flags_reconciliation_stale_analysis_and_halt(env):
     await seed()
-    # новый закрытый бар после анализа, сделка на ручной сверке, активная блокировка
+    # новый закрытый бар после анализа, сделка на ручной сверке, активная блокировка;
+    # бар вне основной сессии (воскресенье) и дневной гэп, похожий на сплит
     async with session_scope() as s:
         s.add(KlineData(symbol="SBER_TQBR", interval="1h", open_time=NOW, close_time=NOW + timedelta(hours=1),
                         open_price=1, high_price=1, low_price=1, close_price=1, volume=1))
-    await add(trade(status="RECONCILIATION_NEEDED"),
+    sunday = datetime(2026, 11, 29, 9, tzinfo=timezone.utc)
+    await add(KlineData(symbol="GAZP_TQBR", interval="1h", open_time=sunday,
+                        close_time=sunday + timedelta(hours=1), open_price=1, high_price=1,
+                        low_price=1, close_price=1, volume=1),
+              KlineData(symbol="GAZP_TQBR", interval="1d", open_time=NOW + timedelta(days=1),
+                        close_time=NOW + timedelta(days=2), open_price=10_000, high_price=10_000,
+                        low_price=10_000, close_price=10_000, volume=1),
+              trade(status="RECONCILIATION_NEEDED"),
               trade(symbol="GAZP_TQBR", status="PENDING_OPEN",
                     updated_at=NOW - timedelta(hours=1), client_order_id="x" * 36),
               RiskHalt(account_id="acc", kind="TOTAL", reason="drawdown", equity=1,
@@ -104,8 +121,11 @@ async def test_check_flags_reconciliation_stale_analysis_and_halt(env):
         text[c.level].append(f"{c.name}: {c.message}")
     joined = "\n".join(f"{k} {v}" for k, vs in text.items() for v in vs)
     assert "FAIL сделки: требуют ручной сверки" in joined
+    assert "FAIL сессия: " in joined and "вне основной сессии" in joined
+    assert "WARN сплиты" in joined and "GAZP_TQBR" in joined
     assert "WARN сделки: ордер без финального статуса" in joined
-    assert "WARN анализ: последний закрытый бар не проанализирован: SBER_TQBR" in joined
+    behind = next(line for line in joined.splitlines() if "бар не проанализирован" in line)
+    assert behind.startswith("WARN анализ:") and "SBER_TQBR" in behind
     assert "WARN риск: блокировка TOTAL" in joined
 
 
@@ -120,7 +140,7 @@ async def test_check_exit_code(env, capsys):
 
 
 def test_alembic_head_is_latest_revision():
-    assert cli.alembic_head() == "b3f6a1d9e2c4"
+    assert cli.alembic_head() == "c4e8b2a7f915"
 
 
 # --- отчёты
@@ -137,7 +157,8 @@ async def test_reports_render_on_real_analysis(env, capsys):
                   (cli.cmd_risk, args(days=7)), (cli.cmd_candles, args(symbol="SBER_TQBR"))]:
         assert await fn(a) == 0, fn.__name__
     out = capsys.readouterr().out
-    for expected in ("Последний анализ по инструментам", "SBER_TQBR", "GAZP_TQBR", "Семейства",
+    for expected in ("Профиль default: STRONG BUY ≥ +5, BUY ≥ +3", "профиль default: покупка",
+                     "Последний анализ по инструментам", "SBER_TQBR", "GAZP_TQBR", "Семейства",
                      "Пивоты", "5y", "Активные сделки (1)", "Закрытые за 30 дн. (1)",
                      "прибыльных 1 (100%)", "+990.00", "Капитал по дням", "по причине выхода: TP ×1"):
         assert expected in out, expected
@@ -227,3 +248,51 @@ def test_logs_filters_and_summary(monkeypatch, capsys):
     row = next(line for line in out.splitlines() if line.startswith("29.11 08:00"))
     assert row.split() == ["29.11", "08:00", "1", "5", "2", "1", "2"]  # свечи, баров, анализ, BUY, ошибки
     assert "Последние ошибки" in out
+
+
+# --- профили из консоли ---
+
+def profile_args(action, name="default", **kw):
+    return Namespace(action=action, name=name, **{"values": [], "delete": False, **kw})
+
+
+async def test_profile_set_validates_and_persists(env, capsys):
+    await cli.cmd_profile(profile_args("set", values=["stop_loss_pct=1,5", "buy_min_score=4",
+                                                      "exit_on_sell_signal=false"]))
+    strategy = await load_strategy()
+    base = strategy.base
+    assert (base.stop_loss_pct, base.buy_min_score, base.exit_on_sell_signal) == (1.5, 4, False)
+    for bad in (["stop_loss_pct=99"], ["unknown=1"], ["buy_enabled=maybe"], ["name=x"]):
+        with pytest.raises(ValueError):
+            await cli.cmd_profile(profile_args("set", values=bad))
+    assert (await load_strategy()).base == base  # ошибочные значения не записаны
+
+
+async def test_profile_clone_use_and_symbol_overrides(env, capsys):
+    assert await cli.cmd_profile(profile_args("clone", new_name="mine")) == 0
+    assert (await load_strategy()).base.name == "default"
+    assert await cli.cmd_profile(profile_args("use", "mine")) == 0
+    await cli.cmd_profile(profile_args("symbol", "mine", symbol_name="sber_tqbr",
+                                       values=["enabled=false", "take_profit_pct=6"]))
+    strategy = await load_strategy()
+    assert strategy.base.name == "mine" and not strategy.entries_allowed("SBER_TQBR")
+    assert strategy.for_symbol("SBER_TQBR").take_profit_pct == 6
+    await cli.cmd_profile(profile_args("symbol", "mine", symbol_name="SBER_TQBR", delete=True))
+    assert (await load_strategy()).overrides == {}
+    assert await cli.cmd_profile(profile_args("show", "mine")) == 0
+    assert await cli.cmd_profile(profile_args("list", None)) == 0
+    assert await cli.cmd_profile(profile_args("use", "nope")) == 1
+
+
+async def test_backtest_commands_on_stored_data(env, capsys):
+    await seed()
+    run_args = Namespace(days=60, symbols=None, profile=None, no_save=False)
+    for symbol in SYMBOLS:
+        await history.compute_signals(symbol, NOW - timedelta(days=3))
+    assert await cli.cmd_backtest_run(run_args) == 0
+    assert await cli.cmd_backtest_list(Namespace(limit=5)) == 0
+    run_id = (await cli.fetch("SELECT max(id) AS i FROM backtest_runs"))[0]["i"]
+    assert await cli.cmd_backtest_show(Namespace(run_id=run_id, limit=5)) == 0
+    out = capsys.readouterr().out
+    assert "Реальные сделки не создаются" in out and "Что было с ценой" in out
+    assert (await cli.fetch("SELECT count(*) AS n FROM open_trades"))[0]["n"] == 0

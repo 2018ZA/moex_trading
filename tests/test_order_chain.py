@@ -14,7 +14,7 @@ from t_tech.invest.schemas import (
 )
 
 from trading_system.config import InstrumentConfig, get_settings
-from trading_system.db.models import KlineData, OpenTrade, OscillatorData
+from trading_system.db.models import ProfileSymbolSetting, StrategyProfileRow, AccountEquityHistory, KlineData, OpenTrade, OscillatorData
 from trading_system.db.session import session_scope
 from trading_system.infrastructure.orders import average_fill_price, is_refusal, make_order_id
 from trading_system.services import trade_initiation, trade_service
@@ -22,6 +22,7 @@ from trading_system.services import trade_initiation, trade_service
 UID = "e6123145-9665-43e0-8413-cd61b8aa9b13"
 SYMBOL = "SBER_TQBR"
 LOT = 10
+SCORES = {"STRONG BUY": 6, "BUY": 3, "NEUTRAL": 0, "SELL": -3, "STRONG SELL": -6}
 COMMISSION = Decimal("0.0005")  # как в песочнице: 0,05 % от суммы
 
 
@@ -148,7 +149,26 @@ def broker(monkeypatch, features):
 
     monkeypatch.setattr(trade_initiation, "tinkoff_client", factory)
     monkeypatch.setattr(trade_service, "tinkoff_client", factory)
+    fake.market_is_open = True
+
+    async def market_open(_client, now=None):
+        return fake.market_is_open
+
+    monkeypatch.setattr(trade_initiation, "market_open", market_open)
+    monkeypatch.setattr(trade_service, "market_open", market_open)
     return fake
+
+
+async def set_profile(**values):
+    async with session_scope() as s:
+        await s.execute(update(StrategyProfileRow).where(StrategyProfileRow.name == "default")
+                        .values(**values))
+
+
+@pytest.fixture
+async def db(db):
+    """Цепочка ордеров проверяется на стопе 1.5×ATR; процентный режим — отдельными тестами."""
+    await set_profile(stop_mode="atr")
 
 
 def bar_time(hour=7):
@@ -170,7 +190,10 @@ async def add_signal(signal="BUY", hour=7, atr=Decimal(3), moment=None, symbol=S
             stoch_k=50, stoch_signal="neutral", cci=0, cci_signal="neutral",
             williams_r=-50, wr_signal="neutral", mfi=50, mfi_signal="neutral",
             uo=50, uo_signal="neutral", bb_position="between", bb_signal="neutral",
-            overall_score=3, overall_signal=signal))
+            overall_score=SCORES[signal], overall_signal=signal,
+            composite_score=Decimal(SCORES[signal]) / 10,
+            trend_score=Decimal("0.5") if SCORES[signal] > 0 else Decimal("-0.5"),
+            details={"family_count": 5}))
 
 
 async def enter(broker):
@@ -542,8 +565,8 @@ async def test_no_cash_no_entry(db, broker):
     assert broker.posted == []
 
 
-async def test_max_open_positions(db, broker, monkeypatch):
-    monkeypatch.setattr(get_settings().app.risk, "max_open_positions", 1)
+async def test_max_open_positions(db, broker):
+    await set_profile(max_open_positions=1)
     async with session_scope() as s:
         s.add(OpenTrade(symbol="GAZP_TQBR", side="LONG", quantity_lots=1, entry_price=1,
                         stop_loss=1, take_profit=2, status="OPEN",
@@ -573,6 +596,117 @@ async def test_drawdown_halt_keeps_stop_loss(db, broker):
     assert len(sells(broker)) == 1 and (await the_trade()).status == "CLOSED"
 
 
+# --- профиль стратегии и часы биржи ---
+
+async def test_percent_stop_and_take_from_profile(db, broker):
+    await set_profile(stop_mode="percent", stop_loss_pct=2, take_profit_pct=5)
+    await add_signal(atr=None)  # процентному режиму ATR не нужен
+    await enter(broker)
+    trade = await the_trade()
+    assert (trade.stop_loss, trade.take_profit) == (Decimal(294), Decimal(315))
+    assert trade.profile_snapshot["name"] == "default" and trade.profile_id is not None
+    assert trade.profile_snapshot["take_profit_pct"] == 5
+
+
+async def test_profile_threshold_applies_to_stored_signal(db, broker):
+    """Сигнал пересчитывается по действующему профилю: повышенный порог отменяет вход."""
+    await set_profile(buy_min_score=4, strong_buy_score=5)
+    await add_signal("BUY")  # скор +3
+    await enter(broker)
+    assert broker.posted == []
+    await set_profile(buy_min_score=3)
+    await enter(broker)
+    assert len(broker.posted) == 1
+
+
+async def test_symbol_override_disables_and_changes_stop(db, broker):
+    async with session_scope() as s:
+        profile = (await s.execute(select(StrategyProfileRow))).scalar_one()
+        s.add(ProfileSymbolSetting(profile_id=profile.id, symbol=SYMBOL, enabled=False))
+    await add_signal()
+    await enter(broker)
+    assert broker.posted == []
+    async with session_scope() as s:
+        await s.execute(update(ProfileSymbolSetting).values(enabled=True, stop_loss_pct=1))
+    await set_profile(stop_mode="percent", take_profit_pct=4)
+    await enter(broker)
+    assert (await the_trade()).stop_loss == Decimal(297)
+
+
+async def test_buy_disabled_and_no_active_profile(db, broker):
+    await set_profile(buy_enabled=False)
+    await add_signal()
+    await enter(broker)
+    await set_profile(buy_enabled=True, is_active=False)
+    await enter(broker)
+    assert broker.posted == []
+    async with session_scope() as s:  # капитал всё равно записан
+        assert await s.scalar(select(func.count()).select_from(AccountEquityHistory)) == 2
+
+
+async def test_no_entry_when_market_closed(db, broker):
+    broker.market_is_open = False
+    await add_signal()
+    await enter(broker)
+    assert broker.posted == [] and await all_trades() == []
+
+
+async def test_stop_waits_for_open_market(db, broker):
+    await opened(broker)
+    broker.price = Decimal(250)
+    broker.market_is_open = False
+    await trade_service.run()
+    assert sells(broker) == [] and (await the_trade()).status == "OPEN"
+    broker.market_is_open = True
+    await trade_service.run()
+    assert (await the_trade()).status == "CLOSED"
+
+
+async def test_daily_entry_limit(db, broker):
+    await opened(broker)
+    broker.price = Decimal(250)
+    await trade_service.run()
+    assert (await the_trade()).status == "CLOSED"
+    broker.price = Decimal(300)
+    await add_signal(hour=8, moment=bar_time() + timedelta(minutes=1))
+    await enter(broker)
+    assert len(await all_trades()) == 1
+    await set_profile(max_entries_per_symbol_per_day=2)
+    await enter(broker)
+    assert len(await all_trades()) == 2
+
+
+async def _backdate_entry(hours=3):
+    async with session_scope() as s:
+        past = datetime.now(timezone.utc) - timedelta(hours=hours)
+        await s.execute(update(OpenTrade).values(opened_at=past, created_at=past))
+
+
+@pytest.mark.parametrize("exit_enabled", [True, False])
+async def test_sell_signal_closes_long(db, broker, exit_enabled):
+    await opened(broker)
+    await _backdate_entry()
+    await set_profile(exit_on_sell_signal=exit_enabled)
+    await add_signal("SELL", moment=bar_time() + timedelta(minutes=1))
+    await trade_service.run()
+    trade = await the_trade()
+    if exit_enabled:
+        assert (trade.status, trade.exit_reason) == ("CLOSED", "SIGNAL") and broker.units == 0
+    else:
+        assert trade.status == "OPEN" and sells(broker) == []
+
+
+async def test_sell_signal_from_before_entry_is_ignored(db, broker):
+    await opened(broker)
+    # самый свежий сигнал — SELL, но его бар закрылся раньше входа
+    await add_signal("SELL", moment=bar_time() + timedelta(minutes=1))
+    closed = bar_time() + timedelta(hours=1, minutes=1)
+    async with session_scope() as s:
+        await s.execute(update(OpenTrade).values(opened_at=closed + timedelta(minutes=1)))
+    await trade_service.run()
+    assert sells(broker) == [] and (await the_trade()).status == "OPEN"
+
+
 # --- сквозной конвейер ---
 
 @pytest.mark.parametrize("drift", [0.003, -0.003])
@@ -586,6 +720,9 @@ async def test_pipeline_end_to_end(db, broker, monkeypatch, drift):
 
     monkeypatch.setattr(data_service, "tinkoff_client", trade_initiation.tinkoff_client)
     monkeypatch.setattr(data_service, "_depth_checked", set())
+    monkeypatch.setattr(get_settings().app.data_service, "request_pause_seconds", 0)
+    # прогон идёт по реальному времени: фильтр сессии проверяется в test_market/test_data
+    monkeypatch.setattr(data_service, "is_session_bar", lambda t: True)
     now = datetime.now(timezone.utc)
 
     def price_at(t):
@@ -593,13 +730,10 @@ async def test_pipeline_end_to_end(db, broker, monkeypatch, drift):
         hours = max((t - now).total_seconds() / 3600, -1000)
         return 300 * math.exp(drift * hours) * (1 + 0.004 * math.sin(hours / 3))
 
-    async def get_candles(*, instrument_id, from_, to, interval):
-        assert instrument_id == SYMBOL
-        step = timedelta(hours=1) if interval == CandleInterval.CANDLE_INTERVAL_HOUR \
-            else timedelta(days=1)
+    async def get_candles(*, instrument_id, from_, to, interval, candle_source_type):
+        assert instrument_id == SYMBOL and interval == CandleInterval.CANDLE_INTERVAL_HOUR
+        step = timedelta(hours=1)
         t = from_.replace(minute=0, second=0, microsecond=0)
-        if step == timedelta(days=1):
-            t = t.replace(hour=0)
         candles = []
         while t < to:
             o, c = price_at(t), price_at(t + step)
@@ -617,7 +751,7 @@ async def test_pipeline_end_to_end(db, broker, monkeypatch, drift):
         counts = dict((await s.execute(
             select(KlineData.interval, func.count()).group_by(KlineData.interval))).all())
         row = (await s.execute(select(OscillatorData))).scalar_one()
-    assert counts["1h"] >= 90 * 24 - 2 and counts["1d"] >= 1880
+    assert counts["1h"] >= 1890 * 24 - 48 and counts["1d"] >= 1880
     assert now - row.timestamp < timedelta(hours=2)
     assert row.details["family_count"] == 5 and row.pivots["valid_horizons"] == 14
     trades = await all_trades()

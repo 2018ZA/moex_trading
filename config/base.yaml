@@ -8,25 +8,26 @@ environment:
       rest: "https://sandbox-invest-public-api.tbank.ru/rest"
       grpc: "sandbox-invest-public-api.tbank.ru:443"
 
+# Лотность сверена с API 29.11.2026; проверка: moexctl check --broker
 instruments:
   - { symbol: "GAZP_TQBR", lot_size: 10 }
-  - { symbol: "SBER_TQBR", lot_size: 10 }
+  - { symbol: "SBER_TQBR", lot_size: 1 }
   - { symbol: "LKOH_TQBR", lot_size: 1 }
   - { symbol: "GMKN_TQBR", lot_size: 10 }
-  - { symbol: "ROSN_TQBR", lot_size: 10 }
-  - { symbol: "NVTK_TQBR", lot_size: 10 }
+  - { symbol: "ROSN_TQBR", lot_size: 1 }
+  - { symbol: "NVTK_TQBR", lot_size: 1 }
   - { symbol: "PLZL_TQBR", lot_size: 1 }
-  - { symbol: "TATN_TQBR", lot_size: 10 }
-  - { symbol: "CHMF_TQBR", lot_size: 10 }
+  - { symbol: "TATN_TQBR", lot_size: 1 }
+  - { symbol: "CHMF_TQBR", lot_size: 1 }
   - { symbol: "NLMK_TQBR", lot_size: 10 }
   - { symbol: "ALRS_TQBR", lot_size: 10 }
   - { symbol: "MTSS_TQBR", lot_size: 10 }
   - { symbol: "MGNT_TQBR", lot_size: 1 }
   - { symbol: "MOEX_TQBR", lot_size: 10 }
-  - { symbol: "VTBR_TQBR", lot_size: 10000 }
-  - { symbol: "AFKS_TQBR", lot_size: 10 }
+  - { symbol: "VTBR_TQBR", lot_size: 1 }
+  - { symbol: "AFKS_TQBR", lot_size: 100 }
   - { symbol: "IRAO_TQBR", lot_size: 100 }
-  - { symbol: "FEES_TQBR", lot_size: 1000 }
+  - { symbol: "FEES_TQBR", lot_size: 10000 }
   - { symbol: "HYDR_TQBR", lot_size: 1000 }
   - { symbol: "RUAL_TQBR", lot_size: 10 }
 # Фьючерсы (SPBFUT) исключены: нет пересчёта пунктов в рубли, учёта ГО и смены контракта.
@@ -38,25 +39,37 @@ schedule:
   pipeline: "1 * * * *"
   trade_service: "* * * * *"
 
+# Работаем только с основной сессией будних дней. Утренние, вечерние и выходные торги не
+# используются ни в расчётах, ни для ордеров. Расписание меняется по датам (МСК).
+market:
+  schedule_exchange: "MOEX_MRNG_EVNG_E_WKND_DLR"   # праздники и нерабочие дни — из API
+  sessions:
+    # до 14.09.2026: основная сессия 10:00–18:50
+    - { valid_from: "2000-01-01", open: "10:00", close: "18:40", first_bar_hour: 10, last_bar_hour: 18 }
+    # с 14.09.2026: основная сессия 09:00–19:00 (аукцион закрытия с 18:55)
+    - { valid_from: "2026-09-14", open: "09:00", close: "18:50", first_bar_hour: 9, last_bar_hour: 18 }
+
 data_service:
-  series:
-    "1h": { candle_interval: "CANDLE_INTERVAL_HOUR", history_days: 90, chunk_days: 30 }
-    # 5 лет для пивотов до 5y плюс запас на праздники.
-    "1d": { candle_interval: "CANDLE_INTERVAL_DAY", history_days: 1890, chunk_days: 365 }
-  # Каждый запуск перезапрашивает это окно: пропуски закрываются без календаря торгов.
+  candle_source: "CANDLE_SOURCE_EXCHANGE"  # без дилерских свечей выходного дня
+  history_days: 1890          # часовая история: 5 лет для дневных пивотов плюс запас
+  chunk_days: 90              # максимум для часового интервала
+  request_pause_seconds: 0.4  # лимит песочницы 200 запросов/мин
+  # Каждый запуск перезапрашивает это окно: пропуски закрываются без дублей.
   integrity_lookback_days: 7
   retry: { max_attempts: 3, backoff_seconds: 2.0, backoff_multiplier: 2.0 }
+
+backtest:
+  initial_capital: 1000000
+  commission_pct: 0.05   # % за сторону
+  slippage_pct: 0.05     # % к цене рыночной заявки
 
 analysis:
   bars_required: 600       # часовых баров в расчёте
   bars_minimum: 260        # меньше — анализ не выполняется (EMA200 и Ишимоку)
   daily_bars_required: 400 # дневных баров для трендовых индикаторов *_1d
-  min_families: 4          # меньше доступных семейств — сигнал NEUTRAL
-  # Балл = взвешенное среднее баллов семейств, диапазон [-1; 1].
+  # Балл = взвешенное среднее баллов семейств, диапазон [-1; 1]; скор = балл × 10 (−10…+10).
+  # Пороги сигналов, фильтр тренда и min_families — в таблице strategy_profiles.
   family_weights: { trend: 0.30, momentum: 0.15, oscillators: 0.20, volume: 0.15, pivots: 0.20 }
-  score_thresholds: { strong_buy: 0.50, buy: 0.25, sell: -0.25, strong_sell: -0.50 }
-  # Не покупать против тренда и не продавать против него.
-  trend_filter: { enabled: true, min_trend_score: 0.10 }
   # Параметры и веса внутри семейства. Не указанное берётся из services/analysis/catalog.py.
   indicators:
     ema_alignment: { periods: [20, 50, 200] }
@@ -108,16 +121,10 @@ analysis:
       - { name: "3y", days: 1095 }
       - { name: "5y", days: 1826 }
 
+# Торговые параметры (стоп/тейк, риск, лимиты, пороги сигналов) — в таблице strategy_profiles.
 risk:
-  risk_per_trade: 0.01
-  max_position_fraction: 0.10
   min_position_fraction: 0.001
-  atr_multiplier_stop: 1.5
-  risk_reward_ratio: 2.0
-  max_open_positions: 5
   max_positions_per_symbol: 1
-  max_daily_drawdown_pct: 0.05
-  max_equity_drawdown_pct: 0.20
   cash_buffer_pct: 0.005     # запас на комиссию и проскальзывание
 
 trading:
@@ -128,7 +135,6 @@ trading:
   order_state_poll_interval_sec: 2
   order_state_timeout_sec: 30
   idempotency_key_prefix: "tsys"
-  max_signal_age_minutes: 90  # сигнал старше — вход не открывается
 
 trade_service: { reconciliation_tolerance_lots: 0 }
 logging: { level: "INFO", format: "json" }

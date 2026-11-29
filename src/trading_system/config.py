@@ -1,5 +1,6 @@
 """Гибридная конфигурация: YAML (бизнес) + .env (секреты)."""
 from __future__ import annotations
+from datetime import date, time
 from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, SecretStr, model_validator
@@ -16,27 +17,9 @@ class InstrumentConfig(BaseModel):
     lot_size: int = Field(gt=0)
 
 
-# Ограничения GetCandles по контракту API: максимальный период запроса и число свечей.
-CANDLE_API_LIMITS = {
-    "CANDLE_INTERVAL_HOUR": {"max_days": 90, "bars_per_day": 24},
-    "CANDLE_INTERVAL_DAY": {"max_days": 6 * 365, "bars_per_day": 1},
-}
+# Ограничения GetCandles по контракту API: максимальный период часового запроса и число свечей.
+HOUR_MAX_DAYS = 90
 CANDLE_LIMIT_PER_REQUEST = 2400
-
-
-class CandleSeriesConfig(BaseModel):
-    candle_interval: Literal["CANDLE_INTERVAL_HOUR", "CANDLE_INTERVAL_DAY"]
-    history_days: int = Field(gt=0)
-    chunk_days: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def _within_api_limits(self) -> "CandleSeriesConfig":
-        limit = CANDLE_API_LIMITS[self.candle_interval]
-        if self.chunk_days > limit["max_days"]:
-            raise ValueError(f"chunk_days > {limit['max_days']} для {self.candle_interval}")
-        if self.chunk_days * limit["bars_per_day"] > CANDLE_LIMIT_PER_REQUEST:
-            raise ValueError("chunk_days даёт больше 2400 свечей в одном запросе")
-        return self
 
 
 class RetryConfig(BaseModel):
@@ -46,39 +29,51 @@ class RetryConfig(BaseModel):
 
 
 class DataServiceConfig(BaseModel):
-    # Ключ — метка интервала в kline_data.interval.
-    series: dict[Literal["1h", "1d"], CandleSeriesConfig]
+    """Из API грузятся только часовые биржевые свечи; в БД остаются бары основной сессии
+    будних дней, дневные бары (interval='1d') собираются из них."""
+    candle_source: Literal["CANDLE_SOURCE_EXCHANGE"] = "CANDLE_SOURCE_EXCHANGE"
+    history_days: int = Field(default=1890, gt=0)
+    chunk_days: int = Field(default=HOUR_MAX_DAYS, gt=0, le=HOUR_MAX_DAYS)
+    # Пауза между запросами свечей: лимит песочницы 200 запросов в минуту.
+    request_pause_seconds: float = Field(default=0.4, ge=0)
     integrity_lookback_days: int = Field(default=7, gt=0)
     retry: RetryConfig = RetryConfig()
 
+
+class SessionRule(BaseModel):
+    """Расписание основной сессии, действующее с даты valid_from (время МСК)."""
+    valid_from: date
+    # Окно, в котором отправляются ордера (вход, SL/TP, выход по сигналу).
+    open: time
+    close: time
+    # Часовые бары с часом открытия first_bar_hour..last_bar_hour относятся к основной сессии.
+    first_bar_hour: int = Field(ge=0, le=23)
+    last_bar_hour: int = Field(ge=0, le=23)
+
     @model_validator(mode="after")
-    def _expected_intervals(self) -> "DataServiceConfig":
-        expected = {"1h": "CANDLE_INTERVAL_HOUR", "1d": "CANDLE_INTERVAL_DAY"}
-        for label, item in self.series.items():
-            if item.candle_interval != expected[label]:
-                raise ValueError(f"series.{label} должен использовать {expected[label]}")
-        if set(self.series) != set(expected):
-            raise ValueError("Нужны обе серии свечей: 1h и 1d")
+    def _ordered(self) -> "SessionRule":
+        if not (self.open < self.close and self.first_bar_hour <= self.last_bar_hour):
+            raise ValueError("Сессия: open < close и first_bar_hour <= last_bar_hour")
         return self
 
 
-class ScoreThresholds(BaseModel):
-    strong_buy: float
-    buy: float
-    sell: float
-    strong_sell: float
+class MarketConfig(BaseModel):
+    # Площадка для trading_schedules (выходные и праздничные дни биржи).
+    schedule_exchange: str = "MOEX_MRNG_EVNG_E_WKND_DLR"
+    sessions: list[SessionRule] = Field(min_length=1)
 
     @model_validator(mode="after")
-    def _ordered(self) -> "ScoreThresholds":
-        if not (1 >= self.strong_buy >= self.buy > 0 > self.sell >= self.strong_sell >= -1):
-            raise ValueError("Пороги: 1 >= strong_buy >= buy > 0 > sell >= strong_sell >= -1")
+    def _sorted(self) -> "MarketConfig":
+        starts = [r.valid_from for r in self.sessions]
+        if starts != sorted(set(starts)):
+            raise ValueError("market.sessions: valid_from по возрастанию и без повторов")
         return self
 
 
-class TrendFilterConfig(BaseModel):
-    enabled: bool = True
-    # BUY только при балле тренда >= порога, SELL — при <= −порога.
-    min_trend_score: float = Field(default=0.1, ge=0, le=1)
+class BacktestConfig(BaseModel):
+    initial_capital: float = Field(default=1_000_000, gt=0)
+    commission_pct: float = Field(default=0.05, ge=0, lt=5)  # % за сторону (песочница — 0.05)
+    slippage_pct: float = Field(default=0.05, ge=0, lt=5)    # % к цене рыночной заявки
 
 
 class PivotHorizonConfig(BaseModel):
@@ -104,10 +99,7 @@ class AnalysisConfig(BaseModel):
     bars_required: int = Field(default=600, gt=0)
     bars_minimum: int = Field(default=260, gt=0)
     daily_bars_required: int = Field(default=400, gt=0)
-    min_families: int = Field(default=4, ge=1, le=5)
     family_weights: dict[Literal["trend", "momentum", "oscillators", "volume", "pivots"], float]
-    score_thresholds: ScoreThresholds
-    trend_filter: TrendFilterConfig = TrendFilterConfig()
     indicators: dict[str, dict] = {}
     pivots: PivotConfig
 
@@ -125,16 +117,11 @@ class AnalysisConfig(BaseModel):
 
 
 class RiskConfig(BaseModel):
-    risk_per_trade: float = Field(gt=0, le=0.02)
-    max_position_fraction: float = Field(gt=0, le=0.25)
+    """Технические параметры риска. Торговые (SL/TP, риск, лимиты, пороги сигналов) — в таблице
+    strategy_profiles."""
     min_position_fraction: float = 0.001
-    atr_multiplier_stop: float = Field(default=1.5, gt=0)
-    risk_reward_ratio: float = Field(default=2.0, gt=0)
-    max_open_positions: int = Field(default=5, ge=1)
     # Больше одной сделки на символ сверка с позицией брокера не поддерживает.
     max_positions_per_symbol: int = Field(default=1, ge=1, le=1)
-    max_daily_drawdown_pct: float = Field(default=0.05, gt=0, lt=1)
-    max_equity_drawdown_pct: float = Field(default=0.20, gt=0, lt=1)
     # Запас денег на комиссию и проскальзывание рыночного ордера.
     cash_buffer_pct: float = Field(default=0.005, ge=0, lt=0.1)
 
@@ -148,14 +135,15 @@ class TradingConfig(BaseModel):
     order_state_poll_interval_sec: float = 2.0
     order_state_timeout_sec: float = 30.0
     idempotency_key_prefix: str = "tsys"
-    max_signal_age_minutes: int = Field(default=90, gt=0)
 
 
 class AppConfig(BaseModel):
     environment: EnvironmentConfig
     instruments: list[InstrumentConfig]
     schedule: dict[str, str]
+    market: MarketConfig
     data_service: DataServiceConfig
+    backtest: BacktestConfig = BacktestConfig()
     analysis: AnalysisConfig
     risk: RiskConfig
     trading: TradingConfig

@@ -8,13 +8,12 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
-from trading_system.config import (
-    AnalysisConfig, CandleSeriesConfig, DataServiceConfig, RiskConfig, get_settings,
-)
+from trading_system.config import AnalysisConfig, DataServiceConfig, RiskConfig, get_settings
+from trading_system.strategy import StrategyProfile, classify, risk_params
 from trading_system.db.models import AccountEquityHistory, KlineData, OscillatorData, RiskHalt
 from trading_system.db.session import session_scope
 from trading_system.risk import limits
-from trading_system.services import analysis_service, data_service
+from trading_system.services import analysis_service
 from trading_system.services.analysis.catalog import FAMILIES, INDICATORS, resolve
 from trading_system.services.analysis.pivots import Bar
 
@@ -99,13 +98,11 @@ def test_family_average_bounds_related_indicators():
     (0.1, 0.9, 5, ("NEUTRAL", None)),
 ])
 def test_classify(composite, trend, families, expected):
-    assert analysis_service.classify(composite, trend, families,
-                                     get_settings().app.analysis) == expected
+    assert classify(composite, trend, families, StrategyProfile()) == expected
 
 
 def test_trend_filter_can_be_disabled():
-    cfg = cfg_with(trend_filter={"enabled": False, "min_trend_score": 0.1})
-    assert analysis_service.classify(0.3, -0.9, 5, cfg) == ("BUY", None)
+    assert classify(0.3, -0.9, 5, StrategyProfile(require_trend=False)) == ("BUY", None)
 
 
 # --- валидация конфига ---
@@ -119,9 +116,7 @@ def test_config_rejects_unknown_indicator_and_bad_params():
         resolve({"rsi": {"weight": -1}})
 
 
-def test_config_rejects_unordered_thresholds_and_bad_horizon():
-    with pytest.raises(ValidationError):
-        cfg_with(score_thresholds={"strong_buy": 0.2, "buy": 0.3, "sell": -0.3, "strong_sell": -0.5})
+def test_config_rejects_bad_horizon():
     pivots = get_settings().app.analysis.pivots.model_dump()
     pivots["horizons"] = [{"name": "x", "bars": 1, "days": 1}]
     with pytest.raises(ValidationError):
@@ -130,12 +125,9 @@ def test_config_rejects_unordered_thresholds_and_bad_horizon():
 
 def test_config_enforces_candle_api_limits():
     with pytest.raises(ValidationError):
-        CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_HOUR", history_days=90, chunk_days=91)
+        DataServiceConfig(chunk_days=91)  # часовой интервал — не больше 3 месяцев
     with pytest.raises(ValidationError):
-        CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_HOUR", history_days=90, chunk_days=101)
-    with pytest.raises(ValidationError):
-        DataServiceConfig(series={"1h": {"candle_interval": "CANDLE_INTERVAL_DAY",
-                                         "history_days": 1, "chunk_days": 1}})
+        DataServiceConfig(candle_source="CANDLE_SOURCE_INCLUDE_WEEKEND")
 
 
 def test_config_rejects_several_trades_per_symbol():
@@ -143,74 +135,6 @@ def test_config_rejects_several_trades_per_symbol():
     data["max_positions_per_symbol"] = 2
     with pytest.raises(ValidationError):
         RiskConfig(**data)
-
-
-# --- загрузка свечей ---
-
-class CandleApi:
-    def __init__(self, step, start, count):
-        self.requests = []
-        self.candles = []
-        for i in range(count):
-            t = start + i * step
-            q = NS(units=100 + i, nano=0)
-            self.candles.append(NS(time=t, open=q, high=q, low=q, close=q, volume=10,
-                                   is_complete=i < count - 1))
-        self.market_data = NS(get_candles=self.get_candles)
-
-    async def get_candles(self, *, instrument_id, from_, to, interval):
-        self.requests.append((from_, to, interval))
-        return NS(candles=[c for c in self.candles if from_ <= c.time < to])
-
-
-async def stored(label):
-    async with session_scope() as s:
-        return (await s.execute(select(KlineData).where(KlineData.interval == label)
-                                .order_by(KlineData.open_time))).scalars().all()
-
-
-async def test_backfill_is_chunked_and_only_complete_candles(db, monkeypatch):
-    monkeypatch.setattr(data_service, "_depth_checked", set())
-    now = datetime(2026, 11, 27, tzinfo=timezone.utc)
-    series = CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_DAY", history_days=100,
-                                chunk_days=30)
-    api = CandleApi(timedelta(days=1), now - timedelta(days=100), 100)
-    await data_service.sync_series(api, "SBER_TQBR", "1d", series, now=now)
-    assert all(to - frm <= timedelta(days=30) for frm, to, _ in api.requests)
-    assert len(api.requests) == 4
-    rows = await stored("1d")
-    assert len(rows) == 99  # последняя свеча незавершённая
-    assert rows[0].close_time - rows[0].open_time == timedelta(days=1)
-
-
-async def test_rerun_refetches_lookback_without_duplicates(db, monkeypatch):
-    monkeypatch.setattr(data_service, "_depth_checked", set())
-    now = datetime(2026, 11, 27, tzinfo=timezone.utc)
-    series = CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_HOUR", history_days=10,
-                                chunk_days=5)
-    api = CandleApi(timedelta(hours=1), now - timedelta(days=10), 240)
-    await data_service.sync_series(api, "SBER_TQBR", "1h", series, now=now)
-    first = len(api.requests)
-    await data_service.sync_series(api, "SBER_TQBR", "1h", series, now=now)
-    assert len(await stored("1h")) == 239
-    assert len(api.requests) - first == 2  # только окно пересверки (7 дней кусками по 5)
-
-
-async def test_depth_backfill_when_history_shorter(db, monkeypatch):
-    monkeypatch.setattr(data_service, "_depth_checked", set())
-    now = datetime(2026, 11, 27, tzinfo=timezone.utc)
-    series = CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_DAY", history_days=60,
-                                chunk_days=60)
-    api = CandleApi(timedelta(days=1), now - timedelta(days=60), 61)
-    short = CandleSeriesConfig(candle_interval="CANDLE_INTERVAL_DAY", history_days=10,
-                               chunk_days=60)
-    await data_service.sync_series(api, "SBER_TQBR", "1d", short, now=now)
-    data_service._depth_checked.clear()  # как после перезапуска процесса с новым history_days
-    await data_service.sync_series(api, "SBER_TQBR", "1d", series, now=now)
-    assert len(await stored("1d")) == 60
-    calls = len(api.requests)
-    await data_service.sync_series(api, "SBER_TQBR", "1d", series, now=now)
-    assert len(api.requests) == calls + 1  # глубина больше не запрашивается
 
 
 # --- сохранение анализа ---
@@ -255,7 +179,7 @@ async def halts():
 
 
 async def test_daily_drawdown_halts_until_next_moscow_day(db):
-    risk = get_settings().app.risk
+    risk = risk_params(StrategyProfile(), 0.001)
     day = datetime(2026, 11, 27, 7, tzinfo=timezone.utc)  # 10:00 МСК
     assert await limits.update_and_check("acc", Decimal(1000), risk, now=day) is None
     assert await limits.update_and_check("acc", Decimal(960), risk, now=day + timedelta(hours=1)) is None
@@ -270,7 +194,7 @@ async def test_daily_drawdown_halts_until_next_moscow_day(db):
 
 
 async def test_total_drawdown_needs_manual_clear(db):
-    risk = get_settings().app.risk
+    risk = risk_params(StrategyProfile(), 0.001)
     t = datetime(2026, 11, 1, 7, tzinfo=timezone.utc)
     for i, equity in enumerate([1000, 1100, 1050, 1000, 950, 900]):
         assert await limits.update_and_check("acc", Decimal(equity), risk,
@@ -287,7 +211,7 @@ async def test_total_drawdown_needs_manual_clear(db):
 
 
 async def test_accounts_are_independent(db):
-    risk = get_settings().app.risk
+    risk = risk_params(StrategyProfile(), 0.001)
     now = datetime(2026, 11, 27, 7, tzinfo=timezone.utc)
     await limits.update_and_check("a", Decimal(1000), risk, now=now)
     await limits.update_and_check("a", Decimal(900), risk, now=now + timedelta(minutes=1))

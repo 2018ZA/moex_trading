@@ -4,6 +4,10 @@
 - Сопровождаются только длинные позиции по ценным бумагам (positions.securities).
   Фьючерсы, опционы и шорты не открываются и не сопровождаются.
 - SL/TP программные: проверяются при запуске задачи, биржевых стоп-заявок нет.
+- Выход по SL/TP и по сигналу SELL выполняется только в окно основной сессии будних дней:
+  вне него рыночные заявки не отправляются. Гэп через стоп исполняется по цене открытия.
+- Выход по сигналу (профиль: exit_on_sell_signal) — по SELL бара, закрывшегося после входа,
+  не старше SIGNAL_EXIT_MAX_AGE (сигнал последнего бара дня исполняется на следующий день).
 - RECONCILIATION_NEEDED перепроверяется каждый запуск и возвращается в OPEN, когда позиция
   совпала. Пока не совпала, ордера по сделке не отправляются и новый вход по символу закрыт.
 - dry_run: ордера не отправляются и не отменяются, срабатывание SL/TP только логируется.
@@ -23,13 +27,19 @@ from ..infrastructure.orders import (
 )
 from ..infrastructure.quotation import quotation_to_decimal
 from ..infrastructure.tinkoff_client import account_id, tinkoff_client
+from ..market import market_open
+from ..strategy import SIGNAL_SELL, ActiveStrategy, NoActiveProfile, load_strategy, signal_of
 from .order_settlement import release_close, set_status_if, settle_close, settle_entry
 from .positions import securities_balances
+from .trade_initiation import latest_signal
 
 log = structlog.get_logger(__name__)
 
 # get_order_state может не возвращать ордера старше суток.
 ORDER_HISTORY_WINDOW = timedelta(days=1)
+# Покрывает выходные и короткие праздники; более старый сигнал не исполняется.
+SIGNAL_EXIT_MAX_AGE = timedelta(days=4)
+BAR = timedelta(hours=1)
 
 
 async def run() -> None:
@@ -73,15 +83,20 @@ async def run() -> None:
                     reconciled.append(trade)
             except Exception as e:
                 log.error("trade_service.error", trade_id=trade.id, error=repr(e))
-        if not reconciled:
+        if not reconciled or not await market_open(client):
             return
+        try:
+            strategy = await load_strategy()
+        except (NoActiveProfile, ValueError) as e:
+            log.error("strategy.invalid", error=str(e))  # стоп-лоссы работают и без профиля
+            strategy = None
 
         response = await client.market_data.get_last_prices(
             instrument_id=[t.instrument_uid for t in reconciled]
         )
         prices = {lp.instrument_uid: quotation_to_decimal(lp.price) for lp in response.last_prices}
         for trade in reconciled:
-            await _isolated(trade, _check_exit(client, trade, prices, account))
+            await _isolated(trade, _check_exit(client, trade, prices, account, strategy))
 
 
 async def _isolated(trade: OpenTrade, step) -> None:
@@ -113,7 +128,7 @@ async def _process_pending(client, trade: OpenTrade, account: str) -> None:
             # Вход повторно не отправляется: сигнал устарел, а судьба ордера неизвестна.
             log.error("trade.order.unknown", trade_id=trade.id, entry=is_entry)
             await set_status_if(trade.id, trade.status, TradeStatus.RECONCILIATION_NEEDED)
-        elif not dry_run:
+        elif not dry_run and await market_open(client):
             # Тот же order_id: брокер не выставит второй ордер, даже если первый дошёл.
             await _submit_close(client, trade, order_id, account)
         return
@@ -154,7 +169,24 @@ async def _reconcile(trade: OpenTrade, balances: dict[str, int]) -> bool:
     return False
 
 
-async def _check_exit(client, trade: OpenTrade, prices: dict[str, Decimal], account: str) -> None:
+async def _sell_signal(trade: OpenTrade, strategy: ActiveStrategy | None) -> bool:
+    if strategy is None:
+        return False
+    profile = strategy.for_symbol(trade.symbol)
+    if not profile.exit_on_sell_signal:
+        return False
+    row = await latest_signal(trade.symbol)
+    if row is None:
+        return False
+    closed = row.timestamp + BAR
+    opened = trade.opened_at or trade.created_at
+    if closed <= opened or _age(closed) > SIGNAL_EXIT_MAX_AGE:
+        return False
+    return signal_of(row, profile) in SIGNAL_SELL
+
+
+async def _check_exit(client, trade: OpenTrade, prices: dict[str, Decimal], account: str,
+                      strategy: ActiveStrategy | None) -> None:
     price = prices.get(trade.instrument_uid)
     if price is None or price <= 0:
         log.warning("trade.no_price", trade_id=trade.id, symbol=trade.symbol)
@@ -164,6 +196,8 @@ async def _check_exit(client, trade: OpenTrade, prices: dict[str, Decimal], acco
         reason = "SL"
     elif trade.take_profit is not None and price >= trade.take_profit:
         reason = "TP"
+    elif await _sell_signal(trade, strategy):
+        reason = "SIGNAL"
     else:
         log.debug("trade.in_bounds", trade_id=trade.id, price=str(price))
         return

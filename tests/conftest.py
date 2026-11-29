@@ -28,12 +28,14 @@ async def db(monkeypatch):
         pytest.fail("Имя базы в TEST_DATABASE_URL должно содержать 'test'")
 
     from trading_system.db import session
-    from trading_system.db.models import Base
+    from trading_system.db.models import Base, StrategyProfileRow
 
     engine = create_async_engine(url)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
+        # активный профиль со значениями по умолчанию, как после миграции
+        await conn.execute(StrategyProfileRow.__table__.insert().values(name="default", is_active=True))
     monkeypatch.setattr(session, "_engine", engine)
     monkeypatch.setattr(session, "_session_factory",
                         async_sessionmaker(engine, expire_on_commit=False))

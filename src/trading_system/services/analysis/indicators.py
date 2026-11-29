@@ -8,14 +8,21 @@
 """
 from __future__ import annotations
 
-from math import isfinite
-from statistics import pstdev
+from math import fsum, isfinite, sqrt
 from typing import Optional, Sequence
 
 Series = list[Optional[float]]
 
 
 # --- базовые серии ---
+
+def pstdev(values: list[float]) -> float:
+    """Стандартное отклонение генеральной совокупности. fsum даёт точность, а вместо
+    statistics.pstdev (точные дроби) — в десятки раз быстрее на расчёте истории."""
+    n = len(values)
+    mean = fsum(values) / n
+    return sqrt(fsum((v - mean) * (v - mean) for v in values) / n)
+
 
 def _lead(series: Sequence[Optional[float]]) -> int:
     k = 0

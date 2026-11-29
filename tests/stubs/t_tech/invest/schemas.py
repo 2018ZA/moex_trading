@@ -2,6 +2,11 @@
 from enum import IntEnum
 
 
+class CandleSource(IntEnum):
+    CANDLE_SOURCE_UNSPECIFIED = 0
+    CANDLE_SOURCE_EXCHANGE = 1
+
+
 class CandleInterval(IntEnum):
     CANDLE_INTERVAL_HOUR = 4
     CANDLE_INTERVAL_DAY = 5

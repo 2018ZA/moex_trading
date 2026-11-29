@@ -5,18 +5,21 @@
 2. Балл семейства — взвешенное среднее голосов его индикаторов. Родственные индикаторы делят
    вес семейства, поэтому добавление похожего осциллятора не раздувает итог.
 3. Композитный балл — взвешенное среднее баллов семейств (trend, momentum, oscillators,
-   volume, pivots), диапазон [-1; 1]; в overall_score хранится ×100.
-4. Фильтр тренда: BUY только при балле тренда >= min_trend_score, SELL — при <= −порога.
-   Так осцилляторы работают как тайминг входа по тренду, а не как ставка против него.
-5. Если доступно меньше min_families семейств, сигнал NEUTRAL.
+   volume, pivots), диапазон [-1; 1]; скор (overall_score) = балл × 10, целое −10…+10.
+4. Сигнал по порогам, фильтру тренда и min_families активного профиля стратегии
+   (strategy.classify).
 
-Пороги и веса не откалиброваны бэктестом: это параметры, а не доказанное преимущество.
+Расчёт использует только бары основной сессии; дневные бары — только дни до дня текущего
+бара, поэтому расчёт по истории не заглядывает в будущее и совпадает с расчётом в реальном
+времени.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from bisect import bisect_left
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from math import isfinite, sqrt
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import structlog
@@ -26,6 +29,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from ..config import AnalysisConfig, get_settings
 from ..db.models import KlineData, OscillatorData
 from ..db.session import session_scope
+from ..market import MSK
+from ..strategy import NoActiveProfile, StrategyProfile, classify, load_strategy, score10
 from .analysis import indicators as ind
 from .analysis import pivots as pv
 from .analysis.catalog import FAMILIES, resolve
@@ -249,32 +254,9 @@ def _weighted(items: list[tuple[float, float]]) -> Optional[float]:
     return sum(w * v for w, v in items) / total if total > 0 else None
 
 
-def classify(composite: Optional[float], trend: Optional[float], families: int,
-             cfg: AnalysisConfig) -> tuple[str, Optional[str]]:
-    """(сигнал, код причины подавления: insufficient_families или against_trend)."""
-    if composite is None or families < cfg.min_families:
-        return "NEUTRAL", "insufficient_families"
-    thr = cfg.score_thresholds
-    if composite >= thr.strong_buy:
-        signal = "STRONG BUY"
-    elif composite >= thr.buy:
-        signal = "BUY"
-    elif composite <= thr.strong_sell:
-        signal = "STRONG SELL"
-    elif composite <= thr.sell:
-        signal = "SELL"
-    else:
-        return "NEUTRAL", None
-    tf = cfg.trend_filter
-    if tf.enabled:
-        if "BUY" in signal and (trend is None or trend < tf.min_trend_score):
-            return "NEUTRAL", "against_trend"
-        if "SELL" in signal and (trend is None or trend > -tf.min_trend_score):
-            return "NEUTRAL", "against_trend"
-    return signal, None
-
-
-def evaluate(hourly: list[pv.Bar], daily: list[pv.Bar], cfg: AnalysisConfig) -> dict:
+def evaluate(hourly: list[pv.Bar], daily: list[pv.Bar], cfg: AnalysisConfig,
+             profile: Optional[StrategyProfile] = None) -> dict:
+    profile = profile or StrategyProfile()
     spec = resolve(cfg.indicators)
     d = Data(hourly, daily)
     d.atr = ind.finite(ind.last(ind.atr(d.h, d.l, d.c, spec["atr"]["params"]["period"])))
@@ -316,7 +298,7 @@ def evaluate(hourly: list[pv.Bar], daily: list[pv.Bar], cfg: AnalysisConfig) -> 
     available = [(weights.get(f, 0.0), s) for f, s in families.items()
                  if s is not None and weights.get(f, 0.0) > 0]
     composite = _weighted(available)
-    signal, suppressed = classify(composite, families["trend"], len(available), cfg)
+    signal, suppressed = classify(composite, families["trend"], len(available), profile)
     return {
         "price": d.price, "atr": d.atr, "composite": composite, "trend": families["trend"],
         "families": families, "family_count": len(available), "signal": signal,
@@ -327,18 +309,41 @@ def evaluate(hourly: list[pv.Bar], daily: list[pv.Bar], cfg: AnalysisConfig) -> 
 # --- БД ---
 
 async def run_analysis() -> None:
+    try:
+        strategy = await load_strategy()
+    except NoActiveProfile as e:
+        # анализ нужен и без профиля: сигнал считается по значениям по умолчанию
+        log.error("strategy.no_profile", error=str(e))
+        strategy = None
     for inst in get_settings().app.instruments:
         try:
-            await analyze_symbol(inst.symbol)
+            profile = strategy.for_symbol(inst.symbol) if strategy else None
+            await analyze_symbol(inst.symbol, profile)
         except Exception as e:
             log.error("analysis.error", symbol=inst.symbol, error=repr(e))
 
 
-def _bar(row: KlineData) -> pv.Bar:
+def bar_of(row: KlineData) -> pv.Bar:
     return pv.Bar(open_time=row.open_time, close_time=row.close_time,
                   open=float(row.open_price), high=float(row.high_price),
                   low=float(row.low_price), close=float(row.close_price),
                   volume=float(row.volume))
+
+
+def daily_window_days(cfg: AnalysisConfig) -> int:
+    return max([h.days or 0 for h in cfg.pivots.horizons] + [cfg.daily_bars_required * 2]) + 30
+
+
+def daily_before(daily: list[pv.Bar], open_times: list, moment: datetime,
+                 cfg: AnalysisConfig) -> list[pv.Bar]:
+    """Дневные бары дней строго до дня бара moment (МСК) в пределах нужной глубины.
+
+    open_times — отсортированные open_time из daily (для бинарного поиска).
+    """
+    day_start = datetime.combine(moment.astimezone(MSK).date(), time(0), MSK)
+    hi = bisect_left(open_times, day_start)
+    lo = bisect_left(open_times, moment - timedelta(days=daily_window_days(cfg)))
+    return daily[lo:hi]
 
 
 async def _load(symbol: str, cfg: AnalysisConfig):
@@ -353,17 +358,17 @@ async def _load(symbol: str, cfg: AnalysisConfig):
         hourly_rows = list(reversed(res.scalars().all()))
         if not hourly_rows:
             return [], [], None
-        # Только завершённые дневные бары: текущий день в окна пивотов не попадает.
-        max_days = max([h.days or 0 for h in cfg.pivots.horizons] + [cfg.daily_bars_required * 2])
-        since = hourly_rows[-1].open_time - timedelta(days=max_days + 30)
+        last = hourly_rows[-1].open_time
         res = await s.execute(
             select(KlineData)
             .where(KlineData.symbol == symbol, KlineData.interval == "1d",
-                   KlineData.is_complete.is_(True), KlineData.open_time >= since)
+                   KlineData.is_complete.is_(True),
+                   KlineData.open_time >= last - timedelta(days=daily_window_days(cfg)))
             .order_by(KlineData.open_time)
         )
-        daily_rows = res.scalars().all()
-    return [_bar(r) for r in hourly_rows], [_bar(r) for r in daily_rows], hourly_rows[-1]
+        daily = [bar_of(r) for r in res.scalars().all()]
+    daily = daily_before(daily, [b.open_time for b in daily], last, cfg)
+    return [bar_of(r) for r in hourly_rows], daily, hourly_rows[-1]
 
 
 def _zone(x: dict, oversold_label="oversold", overbought_label="overbought") -> str:
@@ -398,7 +403,7 @@ def _row(symbol: str, last_bar: KlineData, result: dict) -> dict:
         "bb_position": bb.get("position", "n/a"),
         "bb_signal": {"above_upper": "overbought", "below_lower": "oversold"}.get(
             bb.get("position", ""), "neutral"),
-        "overall_score": 0 if composite is None else round(composite * 100),
+        "overall_score": score10(composite),
         "overall_signal": result["signal"],
         "close_price": Decimal(str(result["price"])),
         "atr": None if result["atr"] is None else Decimal(str(round(result["atr"], 9))),
@@ -410,21 +415,28 @@ def _row(symbol: str, last_bar: KlineData, result: dict) -> dict:
     }
 
 
-async def analyze_symbol(symbol: str) -> Optional[dict]:
+def upsert_statement(rows: list[dict]):
+    stmt = pg_insert(OscillatorData).values(rows)
+    return stmt.on_conflict_do_update(
+        constraint="uq_oscillator_symbol_time",
+        set_={k: stmt.excluded[k] for k in rows[0] if k not in ("symbol", "timestamp")},
+    )
+
+
+def row_for(symbol: str, kline_id: int, open_time: datetime, result: dict) -> dict:
+    return _row(symbol, SimpleNamespace(id=kline_id, open_time=open_time), result)
+
+
+async def analyze_symbol(symbol: str, profile: Optional[StrategyProfile] = None) -> Optional[dict]:
     cfg = get_settings().app.analysis
     hourly, daily, last_bar = await _load(symbol, cfg)
     if len(hourly) < cfg.bars_minimum or last_bar is None:
         log.warning("analysis.skip", symbol=symbol, bars=len(hourly))
         return None
-    result = evaluate(hourly, daily, cfg)
+    result = evaluate(hourly, daily, cfg, profile)
     row = _row(symbol, last_bar, result)
-    stmt = pg_insert(OscillatorData).values(**row)
-    stmt = stmt.on_conflict_do_update(
-        constraint="uq_oscillator_symbol_time",
-        set_={k: stmt.excluded[k] for k in row if k not in ("symbol", "timestamp")},
-    )
     async with session_scope() as s:
-        await s.execute(stmt)
+        await s.execute(upsert_statement([row]))
     log.info("analysis.done", symbol=symbol, score=row["overall_score"],
              signal=result["signal"], suppressed=result["suppressed"],
              families={k: None if v is None else round(v, 3) for k, v in result["families"].items()})

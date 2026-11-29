@@ -15,6 +15,8 @@ APP_USER="${APP_USER:-moex}"
 DB_NAME="${DB_NAME:-trading_system_moex}"
 DB_USER="${DB_USER:-trading_app}"
 SERVICE=moex-trading
+BACKUP_DIR="${BACKUP_DIR:-/var/backups/moex_trading}"
+RESTART=0
 SDK_SPEC="t-tech-investments==1.51.0"
 SDK_INDEX="https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple"
 CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
@@ -210,6 +212,26 @@ fi
 chown "$APP_USER:$APP_USER" "$APP_DIR/.env"
 chmod 0600 "$APP_DIR/.env"
 
+# ---------------------------------------------------------------- резервная копия
+# Перед миграциями существующая база сохраняется: некоторые миграции удаляют производные данные.
+if [[ "$(psql_pg -d "$DB_NAME" -c "SELECT to_regclass('public.alembic_version') IS NOT NULL")" == "t" ]]; then
+    HEAD="$(cd "$APP_DIR" && as_app "$APP_DIR/.venv/bin/alembic" heads | awk 'NR==1{print $1}')"
+    CURRENT="$(psql_pg -d "$DB_NAME" -c 'SELECT version_num FROM alembic_version')"
+    if [[ -n "$CURRENT" && "$CURRENT" != "$HEAD" ]]; then
+        step "Резервная копия БД перед миграцией $CURRENT -> $HEAD"
+        # на время смены схемы сервис не должен писать в БД
+        if systemctl is-active --quiet "$SERVICE"; then
+            systemctl stop "$SERVICE"
+            RESTART=1
+        fi
+        install -d -m 0700 "$BACKUP_DIR"
+        BACKUP="$BACKUP_DIR/${DB_NAME}_$(date +%Y%m%d_%H%M%S)_$CURRENT.dump"
+        (umask 077; runuser -u postgres -- pg_dump -Fc "$DB_NAME" > "$BACKUP")
+        [[ -s "$BACKUP" ]] || die "резервная копия пуста: $BACKUP"
+        echo "  $BACKUP ($(du -h "$BACKUP" | cut -f1)); восстановление: pg_restore -d <новая_база> <файл>"
+    fi
+fi
+
 # ---------------------------------------------------------------- миграции
 step "Миграции БД (alembic upgrade head)"
 (cd "$APP_DIR" && as_app "$APP_DIR/.venv/bin/alembic" upgrade head)
@@ -222,7 +244,7 @@ systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null
 chmod 0755 "$APP_DIR/moexctl"
 ln -sfn "$APP_DIR/moexctl" /usr/local/bin/moexctl  # статистика и логи: moexctl --help
-if systemctl is-active --quiet "$SERVICE"; then
+if ((RESTART)) || systemctl is-active --quiet "$SERVICE"; then
     systemctl restart "$SERVICE"
     echo "  сервис перезапущен с новым кодом"
 fi
@@ -237,8 +259,13 @@ if ((${#missing[@]})); then
 fi
 cat <<EOF
 Дальше:
-  sudo -u $APP_USER $APP_DIR/.venv/bin/python $APP_DIR/scripts/sandbox_setup.py status
-  sudo -u $APP_USER $APP_DIR/.venv/bin/python $APP_DIR/scripts/sandbox_setup.py open --amount 1000000
-  sudo systemctl start $SERVICE
-  moexctl            # сводка; moexctl check — проверки; moexctl logs -f — логи; moexctl --help
+  moexctl check --broker          # проверки, в т. ч. лотность
+  moexctl history load            # свечи основной сессии (около 10 минут; это делает и конвейер)
+  moexctl backtest --profile default --profile atr --profile conservative
+  moexctl profile                 # стоп/тейк, пороги сигналов, риск
+  moexctl logs -f                 # логи; все команды: moexctl --help
 EOF
+if [[ -z "$(env_get TINKOFF_SANDBOX_ACCOUNT_ID)" ]]; then
+    echo "Счёт песочницы: sudo -u $APP_USER $APP_DIR/.venv/bin/python $APP_DIR/scripts/sandbox_setup.py open --amount 1000000"
+    echo "Затем: sudo systemctl start $SERVICE"
+fi
