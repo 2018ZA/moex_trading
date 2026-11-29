@@ -20,14 +20,22 @@ SDK_INDEX="https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple"
 CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Сертификаты Минцифры: официальный источник — Госуслуги (gosuslugi.ru/crt).
-# Отпечатки SHA-256 сняты с цепочки, которую отдают invest-public-api.tbank.ru и
-# sandbox-invest-public-api.tbank.ru (29.11.2026). Скачанный файл принимается,
-# только если совпал с отпечатком: два независимых источника подтверждают корень.
+# Сертификаты Минцифры. Доверие строится так:
+# 1. Корень (Russian Trusted Root CA) скачивается с Госуслуг (gosuslugi.ru/crt) и
+#    принимается, только если SHA-256 совпал с отпечатком, снятым с цепочки
+#    invest-public-api.tbank.ru и sandbox-invest-public-api.tbank.ru (29.11.2026):
+#    два независимых источника подтверждают один и тот же корень.
+# 2. Промежуточные Sub CA не пинуются: у Минцифры несколько выпусков с одинаковым
+#    именем, и Госуслуги раздают не тот, что присылают серверы T-Bank. Кандидаты —
+#    файл с Госуслуг и промежуточные из цепочек серверов T-Bank; ставится только
+#    тот, что является CA и подписан проверенным корнем (openssl verify).
+#    opensource.tbank.ru присылает лишь конечный сертификат, поэтому нужный ему
+#    Sub CA должен быть в хранилище.
 CA_ROOT_URL="https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
 CA_ROOT_SHA256="D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31"
 CA_SUB_URL="https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
-CA_SUB_SHA256="21:55:78:50:36:C9:00:DB:B5:F1:BB:2A:15:69:C8:0C:55:59:5B:D6:BF:94:86:7A:29:BB:DD:BC:7D:88:A3:F2"
+CA_CHAIN_HOSTS=(invest-public-api.tbank.ru sandbox-invest-public-api.tbank.ru)
+CA_DIR=/usr/local/share/ca-certificates
 
 step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31mОШИБКА: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -78,21 +86,52 @@ echo "  Python: $("$PYTHON" -V)"
 
 # ---------------------------------------------------------------- сертификаты
 step "Сертификаты Минцифры (Russian Trusted Root/Sub CA)"
-install_ca() {  # install_ca NAME URL SHA256
-    local name="$1" url="$2" expected="$3" tmp fp
-    tmp="$(mktemp)"
-    curl -fsS --proto '=https' --tlsv1.2 -m 30 -o "$tmp" "$url"
-    fp="$(openssl x509 -in "$tmp" -noout -fingerprint -sha256 | cut -d= -f2)"
-    if [[ "$fp" != "$expected" ]]; then
-        rm -f "$tmp"
-        die "$name: отпечаток $fp не совпал с ожидаемым $expected — установка прервана"
+CA_TMP="$(mktemp -d)"
+fingerprint() { openssl x509 -in "$1" -noout -fingerprint -sha256 | cut -d= -f2; }
+
+# 1. Корень: Госуслуги + совпадение с отпечатком из цепочки T-Bank.
+curl -fsS --proto '=https' --tlsv1.2 -m 30 -o "$CA_TMP/root.pem" "$CA_ROOT_URL"
+fp="$(fingerprint "$CA_TMP/root.pem")"
+[[ "$fp" == "$CA_ROOT_SHA256" ]] \
+    || die "корень Минцифры: отпечаток $fp не совпал с ожидаемым $CA_ROOT_SHA256 — установка прервана"
+openssl x509 -in "$CA_TMP/root.pem" -noout -checkend 0 >/dev/null \
+    || die "корень Минцифры: срок действия истёк"
+echo "  Root CA: отпечаток совпал"
+
+# 2. Кандидаты в Sub CA: файл с Госуслуг и промежуточные из цепочек серверов T-Bank.
+#    Канал s_client не проверяется, но это не важно: ниже каждый кандидат проверяется
+#    подписью корня, подделать которую без ключа Минцифры нельзя.
+curl -fsS --proto '=https' --tlsv1.2 -m 30 -o "$CA_TMP/cand_gosuslugi.pem" "$CA_SUB_URL" \
+    || echo "  Sub CA с Госуслуг не скачан — используются только цепочки T-Bank"
+for host in "${CA_CHAIN_HOSTS[@]}"; do
+    openssl s_client -connect "$host:443" -servername "$host" -showcerts </dev/null 2>/dev/null \
+        | awk -v p="$CA_TMP/cand_${host}_" '/BEGIN CERT/{n++; f=1} f{print > (p n ".pem")} /END CERT/{f=0}' \
+        || true
+done
+
+rm -f "$CA_DIR"/russian_trusted_*.crt
+install -m 0644 "$CA_TMP/root.pem" "$CA_DIR/russian_trusted_root_ca.crt"
+seen=" $CA_ROOT_SHA256 "
+subs=0
+for cand in "$CA_TMP"/cand_*.pem; do
+    [[ -s "$cand" ]] || continue
+    fp="$(fingerprint "$cand" 2>/dev/null)" || continue
+    [[ -n "$fp" && "$seen" != *" $fp "* ]] || continue
+    seen+="$fp "
+    # только CA-сертификаты (конечные сертификаты серверов отсеиваются) ...
+    openssl x509 -in "$cand" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE' || continue
+    # ... подписанные проверенным корнем и действующие; системное хранилище не используется
+    if openssl verify -no-CApath -no-CAstore -CAfile "$CA_TMP/root.pem" "$cand" >/dev/null 2>&1; then
+        short="$(tr -d : <<<"$fp" | cut -c1-12)"
+        install -m 0644 "$cand" "$CA_DIR/russian_trusted_sub_ca_$short.crt"
+        echo "  Sub CA $short…: подписан корнем, до $(openssl x509 -in "$cand" -noout -enddate | cut -d= -f2)"
+        subs=$((subs + 1))
+    else
+        echo "  пропущен кандидат $(basename "$cand"): не подписан проверенным корнем или истёк"
     fi
-    install -m 0644 "$tmp" "/usr/local/share/ca-certificates/$name.crt"
-    rm -f "$tmp"
-    echo "  $name: отпечаток совпал"
-}
-install_ca russian_trusted_root_ca "$CA_ROOT_URL" "$CA_ROOT_SHA256"
-install_ca russian_trusted_sub_ca  "$CA_SUB_URL"  "$CA_SUB_SHA256"
+done
+rm -rf "$CA_TMP"
+((subs > 0)) || die "не найдено ни одного Sub CA, подписанного корнем Минцифры"
 update-ca-certificates >/dev/null
 for host in opensource.tbank.ru sandbox-invest-public-api.tbank.ru invest-public-api.tbank.ru; do
     # Без -f: важен только успешный TLS-handshake, HTTP-код (404 и т.п.) не важен.
